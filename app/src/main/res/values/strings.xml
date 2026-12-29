@@ -1,0 +1,251 @@
+<resources>
+    <string name="app_name">Waqas Player</string>
+    <string name="brand_full_name">WAQAS VIDEO PLAYER</string>
+    <string name="brand_developer">WAQAS POS SOFTWARE</string>
+    <string name="brand_tagline">Play Everything. Anywhere.</string>
+
+    <!-- Navigation -->
+    <string name="nav_videos">Videos</string>
+    <string name="nav_folders">Folders</string>
+    <string name="nav_music">Music</string>
+    <string name="nav_private">Private</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Home Tabs / Sections -->
+    <string name="tab_all_videos">All Videos</string>
+    <string name="tab_recent">Recent</string>
+    <string name="tab_continue">Continue</string>
+    <string name="tab_favorites">Favorites</string>
+    <string name="tab_playlists">Playlists</string>
+    <string name="section_continue_watching">Continue Watching</string>
+    <string name="section_recent_videos">Recent Videos</string>
+    <string name="section_all_videos">All Videos</string>
+    <string name="section_folders">Folders</string>
+    <string name="section_favorites">Favorites</string>
+    <string name="section_playlists">Playlists</string>
+    <string name="section_private_folder">Private Folder</string>
+    <string name="section_audio_library">Audio Library</string>
+
+    <!-- Actions -->
+    <string name="action_search">Search videos &amp; audio…</string>
+    <string name="action_clear_search">Clear search</string>
+    <string name="action_sort">Sort</string>
+    <string name="action_open_file">Open file / USB / SD</string>
+    <string name="action_refresh">Refresh library</string>
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_next">Next</string>
+    <string name="action_previous">Previous</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_rewind_10">Rewind 10s</string>
+    <string name="action_forward_10">Forward 10s</string>
+    <string name="action_share">Share</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_info">Video info</string>
+    <string name="action_favorite">Toggle favorite</string>
+    <string name="action_hide_private">Move to Private Folder</string>
+    <string name="action_restore_private">Restore from Private Folder</string>
+    <string name="action_add_playlist">Add to playlist</string>
+    <string name="action_create_playlist">Create playlist</string>
+    <string name="action_add_queue">Add to queue</string>
+    <string name="action_play_as_audio">Play in background audio</string>
+    <string name="action_load_subtitle">Load external SRT/ASS/SSA</string>
+    <string name="action_grant_permission">Grant Media Access</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_save">Save</string>
+    <string name="action_close">Close</string>
+    <string name="action_back">Back</string>
+    <string name="action_unlock">Unlock</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_switch_engine">Switch Engine</string>
+
+    <!-- Sort Options -->
+    <string name="sort_name">Name</string>
+    <string name="sort_date">Date</string>
+    <string name="sort_duration">Duration</string>
+    <string name="sort_size">File size</string>
+    <string name="sort_asc">Ascending</string>
+    <string name="sort_desc">Descending</string>
+
+    <!-- Permissions & Empty States -->
+    <string name="perm_title">Access Your Local Media</string>
+    <string name="perm_description">Allow local video and audio access to scan your device offline. Nothing is ever uploaded. You can also open individual files from internal storage, SD cards, or USB drives.</string>
+    <string name="empty_videos_title">No Videos Found</string>
+    <string name="empty_videos_desc">Refresh the scan or open a video directly from your device, SD card, or USB drive.</string>
+    <string name="empty_favorites">No favorite videos yet. Tap the heart icon on any video to save it here.</string>
+    <string name="empty_recent">Your recently played history is empty.</string>
+    <string name="empty_playlists">Create custom playlists to organize your videos and music.</string>
+    <string name="empty_private">No videos hidden in your Private Folder yet.</string>
+    <string name="empty_audio">No local audio tracks found on this device.</string>
+    <string name="empty_search">No matching media found.</string>
+
+    <!-- Private Folder -->
+    <string name="private_note">Note: Videos in the Private Folder are hidden from the app library behind a hashed PIN. Original files are NOT cryptographically encrypted on disk.</string>
+    <string name="private_setup_title">Set Private Folder PIN</string>
+    <string name="private_setup_subtitle">Choose a 4-digit PIN to protect your hidden videos.</string>
+    <string name="private_confirm_subtitle">Re-enter your 4-digit PIN to confirm.</string>
+    <string name="private_enter_title">Enter Private Folder PIN</string>
+    <string name="private_wrong_pin">Incorrect PIN. Please try again.</string>
+    <string name="private_mismatch_pin">PINs did not match. Try again.</string>
+    <string name="private_change_pin">Change PIN</string>
+
+    <!-- Player Controls -->
+    <string name="player_locked">Screen Locked</string>
+    <string name="player_unlocked">Controls Unlocked</string>
+    <string name="player_lock">Lock controls</string>
+    <string name="player_unlock">Unlock controls</string>
+    <string name="player_speed">Speed</string>
+    <string name="player_aspect">Aspect Ratio</string>
+    <string name="player_rotate">Rotate</string>
+    <string name="player_pip">Picture-in-Picture</string>
+    <string name="player_floating">Floating Window</string>
+    <string name="player_background">Background Audio</string>
+    <string name="player_subtitles">Subtitles</string>
+    <string name="player_audio_tracks">Audio Tracks</string>
+    <string name="player_sleep_timer">Sleep Timer</string>
+    <string name="player_queue">Playback Queue</string>
+    <string name="player_engine_exo">Media3</string>
+    <string name="player_engine_vlc">LibVLC</string>
+    <string name="player_brightness">Brightness</string>
+    <string name="player_volume">Volume</string>
+    <string name="player_error_title">Playback Error</string>
+    <string name="player_error_generic">This file could not be decoded by the selected engine. Try switching between Media3 and LibVLC.</string>
+    <string name="player_vlc_fallback">Switching to LibVLC engine for better format compatibility…</string>
+
+    <!-- Subtitles & Audio -->
+    <string name="sub_off">Off</string>
+    <string name="sub_size">Subtitle Size</string>
+    <string name="sub_color">Subtitle Color</string>
+    <string name="sub_position">Vertical Position</string>
+    <string name="sub_delay">Subtitle Sync Offset</string>
+    <string name="audio_delay">Audio Delay Sync</string>
+    <string name="audio_delay_note">Audio delay offset is applied natively on the LibVLC engine. On Media3, switch to LibVLC to apply audio offset.</string>
+
+    <!-- Settings -->
+    <string name="settings_engine">Default Playback Engine</string>
+    <string name="settings_engine_auto">Auto (Media3, fallback to LibVLC)</string>
+    <string name="settings_decoder">Hardware / Software Decoding</string>
+    <string name="settings_decoder_auto">Auto</string>
+    <string name="settings_decoder_hw">Hardware Accelerated</string>
+    <string name="settings_decoder_sw">Software (LibVLC / Fallback)</string>
+    <string name="settings_speed">Default Playback Speed</string>
+    <string name="settings_gestures">Gesture Controls</string>
+    <string name="settings_background">Background Audio Playback</string>
+    <string name="settings_pip">Auto Picture-in-Picture</string>
+    <string name="settings_theme">App Theme</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_system">System Default</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_lang_en">English</string>
+    <string name="settings_lang_ur">اردو (Urdu RTL)</string>
+    <string name="settings_clear_history">Clear Playback History</string>
+    <string name="settings_clear_history_done">Playback history cleared</string>
+    <string name="settings_permissions">App Permissions</string>
+    <string name="settings_about">About</string>
+    <string name="settings_subtitles">Subtitle Preferences</string>
+
+    <!-- Notifications -->
+    <string name="notif_channel_playback">Media Playback</string>
+    <string name="notif_channel_desc">Controls for active audio and video playback</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_delete_title">Delete Media?</string>
+    <string name="dialog_delete_msg">This will permanently remove this file from your device if permitted by Android.</string>
+    <string name="dialog_rename_title">Rename File</string>
+    <string name="dialog_rename_hint">New file name</string>
+    <string name="dialog_playlist_title">New Playlist</string>
+    <string name="dialog_playlist_hint">Playlist name</string>
+    <string name="dialog_clear_history_title">Clear Playback History?</string>
+    <string name="dialog_clear_history_msg">This clears all recent history and saved resume positions. Favorites and playlists remain intact.</string>
+    <string name="sleep_off">Off</string>
+    <string name="sleep_15">15 min</string>
+    <string name="sleep_30">30 min</string>
+    <string name="sleep_45">45 min</string>
+    <string name="sleep_60">60 min</string>
+
+    <!-- Photo Gallery -->
+    <string name="gallery_title">Photos Gallery</string>
+    <string name="gallery_button_short">Photos</string>
+    <string name="gallery_tab_photos">Photos</string>
+    <string name="gallery_tab_albums">Albums</string>
+    <string name="gallery_tab_favorites">Favorites</string>
+    <string name="gallery_today">Today</string>
+    <string name="gallery_yesterday">Yesterday</string>
+    <string name="gallery_perm_title">Access Your Photos</string>
+    <string name="gallery_perm_desc">Allow photo access to browse all images on your device offline (JPG, JPEG, PNG, WEBP, GIF). Videos are never shown here, and nothing is ever uploaded.</string>
+    <string name="gallery_grant_permission">Allow Photos Access</string>
+    <string name="gallery_empty_title">No Photos Found</string>
+    <string name="gallery_empty_desc">No images were found on your device. Tap refresh after adding photos.</string>
+    <string name="gallery_empty_favorites">No favorite photos yet. Tap the heart icon in the photo viewer to save photos here.</string>
+    <string name="gallery_empty_albums">No photo albums found on this device.</string>
+    <string name="gallery_select_all">Select All</string>
+    <string name="gallery_selected_count">%1$d selected</string>
+    <string name="gallery_delete_title">Delete Photo(s)?</string>
+    <string name="gallery_delete_msg">Selected images will be permanently removed if permitted by Android.</string>
+    <string name="gallery_info_title">Photo Info</string>
+    <string name="gallery_only_photos_badge">Photos Only · Offline</string>
+
+    <!-- Music Player -->
+    <string name="nav_photos">Photos</string>
+    <string name="music_title">Music Player</string>
+    <string name="music_only_audio_badge">Audio Only · Offline</string>
+    <string name="music_tab_all_songs">All Songs</string>
+    <string name="music_tab_artists">Artists</string>
+    <string name="music_tab_albums">Albums</string>
+    <string name="music_tab_folders">Folders</string>
+    <string name="music_tab_playlists">Playlists</string>
+    <string name="music_tab_recent">Recently Played</string>
+    <string name="music_tab_favorites">Favorites</string>
+    <string name="music_search_hint">Search songs, artists, albums…</string>
+    <string name="music_shuffle">Shuffle</string>
+    <string name="music_repeat">Repeat</string>
+    <string name="music_play_all">Play All</string>
+    <string name="music_perm_title">Access Your Music &amp; Audio</string>
+    <string name="music_perm_desc">Allow audio access to scan MP3, AAC, M4A, WAV, FLAC, OGG, OPUS and other audio files offline. Videos and photos are never mixed here.</string>
+    <string name="music_grant_perm">Allow Audio Access</string>
+    <string name="music_empty_songs">No audio files found on this device.</string>
+    <string name="music_empty_favs">No favorite songs yet. Tap the heart icon on any track to save it here.</string>
+    <string name="music_empty_recent">No recently played songs yet.</string>
+    <string name="music_now_playing">Now Playing</string>
+    <string name="music_sort_title">Title</string>
+    <string name="music_sort_artist">Artist</string>
+    <string name="music_sort_album">Album</string>
+
+    <!-- Share System (Zapya-style Offline P2P) -->
+    <string name="nav_share">Share</string>
+    <string name="share_title">Waqas Share</string>
+    <string name="share_send">SEND</string>
+    <string name="share_receive">RECEIVE</string>
+    <string name="share_create_group">CREATE GROUP</string>
+    <string name="share_join_group">JOIN GROUP</string>
+    <string name="share_qr_code">QR CODE</string>
+    <string name="share_radar">RADAR</string>
+    <string name="share_apps">SHARE APPS</string>
+    <string name="share_phone_clone">PHONE CLONE</string>
+    <string name="share_history">HISTORY</string>
+
+    <!-- Video Downloader -->
+    <string name="nav_downloader">Download</string>
+    <string name="downloader_title">Video Downloader</string>
+    <string name="dl_paste_hint">Paste Video Link</string>
+    <string name="dl_button">Check &amp; Download</string>
+
+    <!-- Camera Video Recorder -->
+    <string name="nav_camera">Camera</string>
+    <string name="camera_title">Camera Recorder</string>
+    <string name="camera_subtitle">HD / 4K · Offline</string>
+    <string name="camera_notif_title">CAMERA RECORDING ACTIVE</string>
+    <string name="camera_notif_paused">CAMERA RECORDING PAUSED</string>
+    <string name="camera_notif_stop">Stop Recording</string>
+    <string name="camera_perm_title">Camera &amp; Microphone Access</string>
+    <string name="camera_perm_desc">WAQAS VIDEO PLAYER needs camera access to record videos and capture photos, microphone access to record audio with your videos (optional), and notifications to display a visible CAMERA RECORDING ACTIVE indicator while recording. Recordings stay strictly on your device in Movies/WAQAS VIDEO RECORDINGS and are never uploaded.</string>
+    <string name="camera_grant_perm">Allow Camera Access</string>
+    <string name="camera_recordings_title">My Recordings</string>
+    <string name="camera_no_recordings">No recorded videos yet in WAQAS VIDEO RECORDINGS.</string>
+    <string name="camera_bg_note">You must tap Record manually to start. If you press Home while recording, Android may allow recording to continue with a persistent CAMERA RECORDING ACTIVE notification and Stop Recording button. Screen-off recording depends on device manufacturer and Android OS policies and may stop automatically if the OS revokes camera access.</string>
+</resources>
+
+

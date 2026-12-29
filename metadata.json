@@ -1,0 +1,6 @@
+{
+  "name": "Waqas Player",
+  "description": "Play Everything. Anywhere. Native offline video and audio player by WAQAS POS SOFTWARE featuring dual Media3 ExoPlayer and LibVLC engines, MX Player-style gestures, subtitles, PiP, background playback, private PIN folder, Urdu RTL and English UI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

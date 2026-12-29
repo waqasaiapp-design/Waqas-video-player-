@@ -1,0 +1,157 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+import android.util.Base64
+
+private val Context.dataStore by preferencesDataStore(name = "waqas_player_prefs")
+
+class SettingsDataStore(private val context: Context) {
+    private object Keys {
+        val ENGINE = stringPreferencesKey("default_engine")
+        val DECODER = stringPreferencesKey("decoder_mode")
+        val SPEED = floatPreferencesKey("default_speed")
+        val GESTURES = booleanPreferencesKey("gestures_enabled")
+        val BACKGROUND_AUDIO = booleanPreferencesKey("background_playback")
+        val AUTO_PIP = booleanPreferencesKey("auto_pip")
+        val THEME = stringPreferencesKey("theme_mode")
+        val LANGUAGE = stringPreferencesKey("language")
+        val SUB_SIZE = floatPreferencesKey("sub_size_sp")
+        val SUB_COLOR = longPreferencesKey("sub_color_hex")
+        val SUB_BOTTOM_DP = floatPreferencesKey("sub_bottom_dp")
+        val SUB_DELAY_MS = longPreferencesKey("sub_delay_ms")
+        val GRID_LAYOUT = booleanPreferencesKey("grid_layout")
+        val SORT_FIELD = stringPreferencesKey("sort_field")
+        val SORT_DIR = stringPreferencesKey("sort_direction")
+        val PIN_HASH = stringPreferencesKey("private_pin_hash")
+        val PIN_SALT = stringPreferencesKey("private_pin_salt")
+    }
+
+    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        AppSettings(
+            defaultEngine = runCatching {
+                PlaybackEngine.valueOf(prefs[Keys.ENGINE] ?: PlaybackEngine.AUTO.name)
+            }.getOrDefault(PlaybackEngine.AUTO),
+            decoderMode = runCatching {
+                DecoderMode.valueOf(prefs[Keys.DECODER] ?: DecoderMode.AUTO.name)
+            }.getOrDefault(DecoderMode.AUTO),
+            defaultSpeed = prefs[Keys.SPEED] ?: 1.0f,
+            gesturesEnabled = prefs[Keys.GESTURES] ?: true,
+            backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_AUDIO] ?: true,
+            autoPipEnabled = prefs[Keys.AUTO_PIP] ?: true,
+            themeMode = runCatching {
+                AppThemeMode.valueOf(prefs[Keys.THEME] ?: AppThemeMode.DARK.name)
+            }.getOrDefault(AppThemeMode.DARK),
+            language = runCatching {
+                AppLanguage.valueOf(prefs[Keys.LANGUAGE] ?: AppLanguage.ENGLISH.name)
+            }.getOrDefault(AppLanguage.ENGLISH),
+            subtitleStyle = SubtitleStyleConfig(
+                sizeSp = prefs[Keys.SUB_SIZE] ?: 18f,
+                colorHex = prefs[Keys.SUB_COLOR] ?: 0xFFFFFFFFL,
+                bottomPaddingDp = prefs[Keys.SUB_BOTTOM_DP] ?: 48f,
+                delayMs = prefs[Keys.SUB_DELAY_MS] ?: 0L
+            ),
+            isGridLayout = prefs[Keys.GRID_LAYOUT] ?: false,
+            sortField = runCatching {
+                SortField.valueOf(prefs[Keys.SORT_FIELD] ?: SortField.DATE.name)
+            }.getOrDefault(SortField.DATE),
+            sortDirection = runCatching {
+                SortDirection.valueOf(prefs[Keys.SORT_DIR] ?: SortDirection.DESC.name)
+            }.getOrDefault(SortDirection.DESC)
+        )
+    }
+
+    val hasPinFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        !prefs[Keys.PIN_HASH].isNullOrBlank() && !prefs[Keys.PIN_SALT].isNullOrBlank()
+    }
+
+    suspend fun setEngine(engine: PlaybackEngine) {
+        context.dataStore.edit { it[Keys.ENGINE] = engine.name }
+    }
+
+    suspend fun setDecoderMode(mode: DecoderMode) {
+        context.dataStore.edit { it[Keys.DECODER] = mode.name }
+    }
+
+    suspend fun setDefaultSpeed(speed: Float) {
+        context.dataStore.edit { it[Keys.SPEED] = speed.coerceIn(0.25f, 4.0f) }
+    }
+
+    suspend fun setGesturesEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURES] = enabled }
+    }
+
+    suspend fun setBackgroundPlaybackEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.BACKGROUND_AUDIO] = enabled }
+    }
+
+    suspend fun setAutoPipEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_PIP] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        context.dataStore.edit { it[Keys.THEME] = mode.name }
+    }
+
+    suspend fun setLanguage(language: AppLanguage) {
+        context.dataStore.edit { it[Keys.LANGUAGE] = language.name }
+    }
+
+    suspend fun setSubtitleStyle(style: SubtitleStyleConfig) {
+        context.dataStore.edit {
+            it[Keys.SUB_SIZE] = style.sizeSp.coerceIn(12f, 34f)
+            it[Keys.SUB_COLOR] = style.colorHex
+            it[Keys.SUB_BOTTOM_DP] = style.bottomPaddingDp.coerceIn(16f, 200f)
+            it[Keys.SUB_DELAY_MS] = style.delayMs.coerceIn(-30_000L, 30_000L)
+        }
+    }
+
+    suspend fun setGridLayout(isGrid: Boolean) {
+        context.dataStore.edit { it[Keys.GRID_LAYOUT] = isGrid }
+    }
+
+    suspend fun setSort(field: SortField, direction: SortDirection) {
+        context.dataStore.edit {
+            it[Keys.SORT_FIELD] = field.name
+            it[Keys.SORT_DIR] = direction.name
+        }
+    }
+
+    suspend fun savePin(pin: String) {
+        val salt = ByteArray(16)
+        SecureRandom().nextBytes(salt)
+        val hash = derivePinHash(pin, salt)
+        context.dataStore.edit {
+            it[Keys.PIN_SALT] = Base64.encodeToString(salt, Base64.NO_WRAP)
+            it[Keys.PIN_HASH] = Base64.encodeToString(hash, Base64.NO_WRAP)
+        }
+    }
+
+    suspend fun verifyPin(pin: String): Boolean {
+        val prefs = context.dataStore.data.first()
+        val saltB64 = prefs[Keys.PIN_SALT] ?: return false
+        val hashB64 = prefs[Keys.PIN_HASH] ?: return false
+        val salt = Base64.decode(saltB64, Base64.NO_WRAP)
+        val expected = Base64.decode(hashB64, Base64.NO_WRAP)
+        val candidate = derivePinHash(pin, salt)
+        return MessageDigest.isEqual(expected, candidate)
+    }
+
+    private fun derivePinHash(pin: String, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 12_000, 256)
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        return factory.generateSecret(spec).encoded
+    }
+}

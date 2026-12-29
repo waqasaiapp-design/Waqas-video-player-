@@ -1,0 +1,251 @@
+<resources>
+    <string name="app_name">وقاص پلیئر</string>
+    <string name="brand_full_name">WAQAS VIDEO PLAYER</string>
+    <string name="brand_developer">WAQAS POS SOFTWARE</string>
+    <string name="brand_tagline">ہر چیز چلائیں، ہر جگہ۔</string>
+
+    <!-- Navigation -->
+    <string name="nav_videos">ویڈیوز</string>
+    <string name="nav_folders">فولڈرز</string>
+    <string name="nav_music">میوزک</string>
+    <string name="nav_private">نجی فولڈر</string>
+    <string name="nav_settings">ترتیبات</string>
+
+    <!-- Home Tabs / Sections -->
+    <string name="tab_all_videos">تمام ویڈیوز</string>
+    <string name="tab_recent">حالیہ</string>
+    <string name="tab_continue">جاری رکھیں</string>
+    <string name="tab_favorites">پسندیدہ</string>
+    <string name="tab_playlists">پلے لسٹ</string>
+    <string name="section_continue_watching">دیکھنا جاری رکھیں</string>
+    <string name="section_recent_videos">حالیہ ویڈیوز</string>
+    <string name="section_all_videos">تمام ویڈیوز</string>
+    <string name="section_folders">فولڈرز</string>
+    <string name="section_favorites">پسندیدہ</string>
+    <string name="section_playlists">پلے لسٹس</string>
+    <string name="section_private_folder">نجی فولڈر</string>
+    <string name="section_audio_library">آڈیو لائبریری</string>
+
+    <!-- Actions -->
+    <string name="action_search">ویڈیوز اور آڈیو تلاش کریں…</string>
+    <string name="action_clear_search">تلاش صاف کریں</string>
+    <string name="action_sort">ترتیب دیں</string>
+    <string name="action_open_file">فائل / USB / SD کھولیں</string>
+    <string name="action_refresh">لائبریری ریفریش کریں</string>
+    <string name="action_play">چلائیں</string>
+    <string name="action_pause">روکیں</string>
+    <string name="action_next">اگلی</string>
+    <string name="action_previous">پچھلی</string>
+    <string name="action_stop">بند کریں</string>
+    <string name="action_rewind_10">10 سیکنڈ پیچھے</string>
+    <string name="action_forward_10">10 سیکنڈ آگے</string>
+    <string name="action_share">شیئر کریں</string>
+    <string name="action_rename">نام تبدیل کریں</string>
+    <string name="action_delete">حذف کریں</string>
+    <string name="action_info">ویڈیو کی تفصیلات</string>
+    <string name="action_favorite">پسندیدہ</string>
+    <string name="action_hide_private">نجی فولڈر میں منتقل کریں</string>
+    <string name="action_restore_private">نجی فولڈر سے واپس لائیں</string>
+    <string name="action_add_playlist">پلے لسٹ میں شامل کریں</string>
+    <string name="action_create_playlist">نئی پلے لسٹ</string>
+    <string name="action_add_queue">قطار میں شامل کریں</string>
+    <string name="action_play_as_audio">پس منظر میں آڈیو چلائیں</string>
+    <string name="action_load_subtitle">سب ٹائٹل فائل لوڈ کریں</string>
+    <string name="action_grant_permission">میڈیا رسائی کی اجازت دیں</string>
+    <string name="action_cancel">منسوخ کریں</string>
+    <string name="action_confirm">تصدیق کریں</string>
+    <string name="action_save">محفوظ کریں</string>
+    <string name="action_close">بند کریں</string>
+    <string name="action_back">واپس</string>
+    <string name="action_unlock">کھولیں</string>
+    <string name="action_retry">دوبارہ کوشش کریں</string>
+    <string name="action_switch_engine">انجن تبدیل کریں</string>
+
+    <!-- Sort Options -->
+    <string name="sort_name">نام</string>
+    <string name="sort_date">تاریخ</string>
+    <string name="sort_duration">دورانیہ</string>
+    <string name="sort_size">فائل سائز</string>
+    <string name="sort_asc">بڑھتی ترتیب</string>
+    <string name="sort_desc">گھٹتی ترتیب</string>
+
+    <!-- Permissions & Empty States -->
+    <string name="perm_title">مقامی میڈیا تک رسائی</string>
+    <string name="perm_description">اپنے آلے پر موجود ویڈیوز اور آڈیو کو آف لائن اسکین کرنے کے لیے اجازت دیں۔ کوئی بھی فائل اپ لوڈ نہیں کی جاتی۔</string>
+    <string name="empty_videos_title">کوئی ویڈیو نہیں ملی</string>
+    <string name="empty_videos_desc">اسکین ریفریش کریں یا فائل پکر کے ذریعے SD کارڈ یا USB سے ویڈیو کھولیں۔</string>
+    <string name="empty_favorites">ابھی کوئی پسندیدہ ویڈیو نہیں ہے۔</string>
+    <string name="empty_recent">حالیہ دیکھی گئی ویڈیوز کی فہرست خالی ہے۔</string>
+    <string name="empty_playlists">اپنی ویڈیوز اور آڈیو کے لیے پلے لسٹس بنائیں۔</string>
+    <string name="empty_private">نجی فولڈر میں ابھی کوئی ویڈیو موجود نہیں ہے۔</string>
+    <string name="empty_audio">کوئی آڈیو ٹریک نہیں ملا۔</string>
+    <string name="empty_search">کوئی نتیجہ نہیں ملا۔</string>
+
+    <!-- Private Folder -->
+    <string name="private_note">نوٹ: نجی فولڈر کی ویڈیوز پن کوڈ کے ذریعے ایپ لائبریری سے چھپائی جاتی ہیں۔ اصل فائلیں ڈسک پر انکرپٹ نہیں ہوتیں۔</string>
+    <string name="private_setup_title">نجی فولڈر پن مقرر کریں</string>
+    <string name="private_setup_subtitle">4 ہندسوں کا پن منتخب کریں۔</string>
+    <string name="private_confirm_subtitle">تصدیق کے لیے پن دوبارہ درج کریں۔</string>
+    <string name="private_enter_title">نجی فولڈر پن درج کریں</string>
+    <string name="private_wrong_pin">غلط پن۔ دوبارہ کوشش کریں۔</string>
+    <string name="private_mismatch_pin">پن مطابقت نہیں رکھتا۔ دوبارہ کوشش کریں۔</string>
+    <string name="private_change_pin">پن تبدیل کریں</string>
+
+    <!-- Player Controls -->
+    <string name="player_locked">اسکرین لاک ہے</string>
+    <string name="player_unlocked">کنٹرولز کھل گئے</string>
+    <string name="player_lock">کنٹرولز لاک کریں</string>
+    <string name="player_unlock">کنٹرولز ان لاک کریں</string>
+    <string name="player_speed">رفتار</string>
+    <string name="player_aspect">تناسب</string>
+    <string name="player_rotate">گھمائیں</string>
+    <string name="player_pip">پکچر ان پکچر</string>
+    <string name="player_floating">فلوٹنگ ونڈو</string>
+    <string name="player_background">بیک گراؤنڈ آڈیو</string>
+    <string name="player_subtitles">سب ٹائٹلز</string>
+    <string name="player_audio_tracks">آڈیو ٹریکس</string>
+    <string name="player_sleep_timer">سلیپ ٹائمر</string>
+    <string name="player_queue">پلے بیک قطار</string>
+    <string name="player_engine_exo">Media3</string>
+    <string name="player_engine_vlc">LibVLC</string>
+    <string name="player_brightness">روشنی</string>
+    <string name="player_volume">آواز</string>
+    <string name="player_error_title">پلے بیک خرابی</string>
+    <string name="player_error_generic">منتخب کردہ انجن اس فائل کو نہیں چلا سکا۔ Media3 یا LibVLC پر سوئچ کر کے دیکھیں۔</string>
+    <string name="player_vlc_fallback">بہتر مطابقت کے لیے LibVLC انجن استعمال کیا جا رہا ہے…</string>
+
+    <!-- Subtitles & Audio -->
+    <string name="sub_off">بند</string>
+    <string name="sub_size">سب ٹائٹل سائز</string>
+    <string name="sub_color">سب ٹائٹل رنگ</string>
+    <string name="sub_position">عمودی پوزیشن</string>
+    <string name="sub_delay">سب ٹائٹل ٹائمنگ</string>
+    <string name="audio_delay">آڈیو تاخیر</string>
+    <string name="audio_delay_note">آڈیو تاخیر LibVLC انجن پر دستیاب ہے۔</string>
+
+    <!-- Settings -->
+    <string name="settings_engine">ڈیفالٹ پلے بیک انجن</string>
+    <string name="settings_engine_auto">خودکار (Media3، پھر LibVLC)</string>
+    <string name="settings_decoder">ہارڈویئر / سافٹ ویئر ڈیکوڈنگ</string>
+    <string name="settings_decoder_auto">خودکار</string>
+    <string name="settings_decoder_hw">ہارڈویئر</string>
+    <string name="settings_decoder_sw">سافٹ ویئر</string>
+    <string name="settings_speed">ڈیفالٹ رفتار</string>
+    <string name="settings_gestures">جیسچر کنٹرولز</string>
+    <string name="settings_background">پس منظر میں آڈیو</string>
+    <string name="settings_pip">خودکار پکچر ان پکچر</string>
+    <string name="settings_theme">تھیم</string>
+    <string name="settings_theme_dark">ڈارک</string>
+    <string name="settings_theme_light">لائٹ</string>
+    <string name="settings_theme_system">سسٹم</string>
+    <string name="settings_language">زبان</string>
+    <string name="settings_lang_en">English</string>
+    <string name="settings_lang_ur">اردو (RTL)</string>
+    <string name="settings_clear_history">ہسٹری صاف کریں</string>
+    <string name="settings_clear_history_done">پلے بیک ہسٹری صاف ہو گئی</string>
+    <string name="settings_permissions">ایپ اجازتیں</string>
+    <string name="settings_about">متعلق</string>
+    <string name="settings_subtitles">سب ٹائٹل ترتیبات</string>
+
+    <!-- Notifications -->
+    <string name="notif_channel_playback">میڈیا پلے بیک</string>
+    <string name="notif_channel_desc">آڈیو اور ویڈیو پلے بیک کنٹرولز</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_delete_title">فائل حذف کریں؟</string>
+    <string name="dialog_delete_msg">اگر اینڈرائیڈ اجازت دے تو یہ فائل مستقل طور پر حذف ہو جائے گی۔</string>
+    <string name="dialog_rename_title">نام تبدیل کریں</string>
+    <string name="dialog_rename_hint">نیا نام</string>
+    <string name="dialog_playlist_title">نئی پلے لسٹ</string>
+    <string name="dialog_playlist_hint">پلے لسٹ کا نام</string>
+    <string name="dialog_clear_history_title">پلے بیک ہسٹری صاف کریں؟</string>
+    <string name="dialog_clear_history_msg">حالیہ دیکھی گئی ویڈیوز اور آخری پوزیشن مٹ جائیں گی۔</string>
+    <string name="sleep_off">بند</string>
+    <string name="sleep_15">15 منٹ</string>
+    <string name="sleep_30">30 منٹ</string>
+    <string name="sleep_45">45 منٹ</string>
+    <string name="sleep_60">60 منٹ</string>
+
+    <!-- Photo Gallery -->
+    <string name="gallery_title">فوٹو گیلری</string>
+    <string name="gallery_button_short">تصاویر</string>
+    <string name="gallery_tab_photos">تصاویر</string>
+    <string name="gallery_tab_albums">البمز</string>
+    <string name="gallery_tab_favorites">پسندیدہ</string>
+    <string name="gallery_today">آج</string>
+    <string name="gallery_yesterday">کل</string>
+    <string name="gallery_perm_title">تصاویر تک رسائی</string>
+    <string name="gallery_perm_desc">فون کی تمام تصاویر (JPG, JPEG, PNG, WEBP, GIF) آف لائن دیکھنے کے لیے اجازت دیں۔ یہاں کوئی ویڈیو نہیں دکھائی جاتی اور کچھ اپ لوڈ نہیں ہوتا۔</string>
+    <string name="gallery_grant_permission">تصاویر کی اجازت دیں</string>
+    <string name="gallery_empty_title">کوئی تصویر نہیں ملی</string>
+    <string name="gallery_empty_desc">آلے پر کوئی تصویر موجود نہیں۔ تصاویر شامل کرنے کے بعد ریفریش کریں۔</string>
+    <string name="gallery_empty_favorites">ابھی کوئی پسندیدہ تصویر نہیں ہے۔</string>
+    <string name="gallery_empty_albums">کوئی فوٹو البم نہیں ملا۔</string>
+    <string name="gallery_select_all">سب منتخب کریں</string>
+    <string name="gallery_selected_count">%1$d منتخب</string>
+    <string name="gallery_delete_title">تصاویر حذف کریں؟</string>
+    <string name="gallery_delete_msg">اگر اینڈرائیڈ اجازت دے تو منتخب کردہ تصاویر مستقل طور پر حذف ہو جائیں گی۔</string>
+    <string name="gallery_info_title">تصویر کی تفصیل</string>
+    <string name="gallery_only_photos_badge">صرف تصاویر · آف لائن</string>
+
+    <!-- Music Player -->
+    <string name="nav_photos">تصاویر</string>
+    <string name="music_title">میوزک پلیئر</string>
+    <string name="music_only_audio_badge">صرف آڈیو · آف لائن</string>
+    <string name="music_tab_all_songs">تمام گانے</string>
+    <string name="music_tab_artists">فنکار</string>
+    <string name="music_tab_albums">البمز</string>
+    <string name="music_tab_folders">فولڈرز</string>
+    <string name="music_tab_playlists">پلے لسٹ</string>
+    <string name="music_tab_recent">حالیہ چلائے گئے</string>
+    <string name="music_tab_favorites">پسندیدہ</string>
+    <string name="music_search_hint">گانے، فنکار یا البم تلاش کریں…</string>
+    <string name="music_shuffle">شفل</string>
+    <string name="music_repeat">ریپیٹ</string>
+    <string name="music_play_all">سب چلائیں</string>
+    <string name="music_perm_title">میوزک اور آڈیو تک رسائی</string>
+    <string name="music_perm_desc">فون کی تمام آڈیو فائلیں (MP3, AAC, M4A, WAV, FLAC, OGG, OPUS) آف لائن اسکین کرنے کی اجازت دیں۔ یہاں ویڈیوز اور تصاویر شامل نہیں ہوتیں۔</string>
+    <string name="music_grant_perm">آڈیو کی اجازت دیں</string>
+    <string name="music_empty_songs">اس آلے پر کوئی آڈیو فائل نہیں ملی۔</string>
+    <string name="music_empty_favs">ابھی کوئی پسندیدہ گانا موجود نہیں۔</string>
+    <string name="music_empty_recent">ابھی تک کوئی گانا نہیں چلایا گیا۔</string>
+    <string name="music_now_playing">اب چل رہا ہے</string>
+    <string name="music_sort_title">نام</string>
+    <string name="music_sort_artist">فنکار</string>
+    <string name="music_sort_album">البم</string>
+
+    <!-- Share System (Zapya-style Offline P2P) -->
+    <string name="nav_share">شیئر</string>
+    <string name="share_title">وقاص شیئر</string>
+    <string name="share_send">بھیجیں</string>
+    <string name="share_receive">وصول کریں</string>
+    <string name="share_create_group">گروپ بنائیں</string>
+    <string name="share_join_group">گروپ جوائن</string>
+    <string name="share_qr_code">کیو آر کوڈ</string>
+    <string name="share_radar">ریڈار</string>
+    <string name="share_apps">ایپس شیئر</string>
+    <string name="share_phone_clone">فون کلون</string>
+    <string name="share_history">ہسٹری</string>
+
+    <!-- Video Downloader -->
+    <string name="nav_downloader">ڈاؤنلوڈ</string>
+    <string name="downloader_title">ویڈیو ڈاؤن لوڈر</string>
+    <string name="dl_paste_hint">ویڈیو لنک پیسٹ کریں</string>
+    <string name="dl_button">چیک کریں اور ڈاؤنلوڈ کریں</string>
+
+    <!-- Camera Video Recorder -->
+    <string name="nav_camera">کیمرہ</string>
+    <string name="camera_title">کیمرہ ریکارڈر</string>
+    <string name="camera_subtitle">HD / 4K · آف لائن</string>
+    <string name="camera_notif_title">CAMERA RECORDING ACTIVE</string>
+    <string name="camera_notif_paused">کیمرہ ریکارڈنگ رکی ہوئی ہے</string>
+    <string name="camera_notif_stop">Stop Recording</string>
+    <string name="camera_perm_title">کیمرہ اور مائیکروفون کی اجازت</string>
+    <string name="camera_perm_desc">ویڈیو اور تصویر بنانے کے لیے کیمرہ، آواز ریکارڈ کرنے کے لیے مائیکروفون (اختیاری) اور ریکارڈنگ کے دوران واضح CAMERA RECORDING ACTIVE نوٹیفکیشن دکھانے کے لیے نوٹیفکیشن کی اجازت درکار ہے۔ تمام ریکارڈنگز صرف آپ کے فون میں Movies/WAQAS VIDEO RECORDINGS میں محفوظ ہوتی ہیں۔</string>
+    <string name="camera_grant_perm">کیمرہ اجازت دیں</string>
+    <string name="camera_recordings_title">میری ریکارڈنگز</string>
+    <string name="camera_no_recordings">WAQAS VIDEO RECORDINGS میں ابھی کوئی ویڈیو موجود نہیں۔</string>
+    <string name="camera_bg_note">ریکارڈنگ صرف آپ کے خود بٹن دبانے سے شروع ہوتی ہے۔ ہوم بٹن دبانے پر اگر اینڈرائیڈ اجازت دے تو واضح CAMERA RECORDING ACTIVE نوٹیفکیشن اور Stop Recording بٹن کے ساتھ ریکارڈنگ جاری رہ سکتی ہے۔ اسکرین بند ہونے پر ریکارڈنگ کا انحصار فون اور اینڈرائیڈ پالیسی پر ہے، اور اگر اینڈرائیڈ کیمرہ بند کر دے تو ریکارڈنگ محفوظ طریقے سے ختم ہو جائے گی۔</string>
+</resources>
+
+

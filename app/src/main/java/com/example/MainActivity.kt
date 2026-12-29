@@ -1,0 +1,1251 @@
+package com.example
+
+import android.Manifest
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.util.Rational
+import android.view.ViewGroup
+import android.content.ContextWrapper
+import android.content.res.AssetManager
+import android.content.res.Resources
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import com.example.data.AppLanguage
+import com.example.data.MainDestination
+import com.example.data.MediaItemModel
+import com.example.data.PhotoItem
+import com.example.data.PlaybackEngine
+import com.example.ui.MainViewModel
+import com.example.ui.PhotoGalleryViewModel
+import com.example.ui.components.AddToPlaylistDialog
+import com.example.ui.components.CreatePlaylistDialog
+import com.example.ui.components.DeleteConfirmDialog
+import com.example.ui.components.PersistentMiniPlayer
+import com.example.ui.components.RenameMediaDialog
+import com.example.ui.components.SortDialog
+import com.example.ui.components.VideoInfoDialog
+import com.example.ui.screens.AudioPlayerScreen
+import com.example.ui.screens.FoldersScreen
+import com.example.ui.screens.FullMusicPlayerScreen
+import com.example.ui.screens.HomeLibraryScreen
+import com.example.ui.screens.PhotoGalleryScreen
+import com.example.ui.screens.PhotoViewerScreen
+import com.example.ui.screens.PrivateFolderScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.camera.CameraRecordingService
+import com.example.camera.CameraViewModel
+import com.example.camera.RecordingState
+import com.example.downloader.DownloaderViewModel
+import com.example.share.ShareViewModel
+import com.example.ui.screens.CameraRecorderScreen
+import com.example.ui.screens.DownloaderScreen
+import com.example.ui.screens.VideoPlayerScreen
+import com.example.ui.screens.share.ShareRootScreen
+import com.example.ui.theme.WaqasPlayerTheme
+import org.videolan.libvlc.util.VLCVideoLayout
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var viewModel: MainViewModel
+    private lateinit var photoViewModel: PhotoGalleryViewModel
+    private lateinit var shareViewModel: ShareViewModel
+    private lateinit var downloaderViewModel: DownloaderViewModel
+    private lateinit var cameraViewModel: CameraViewModel
+    private val inPipMode = mutableStateOf(false)
+    private var pendingDeleteItem: MediaItemModel? = null
+    private var pendingDeletePhotos: List<PhotoItem> = emptyList()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val app = application as WaqasPlayerApp
+        viewModel = ViewModelProvider(
+            this,
+            MainViewModel.Factory(
+                repository = app.container.mediaRepository,
+                settingsStore = app.container.settingsDataStore,
+                playbackController = app.container.playbackController
+            )
+        )[MainViewModel::class.java]
+
+        photoViewModel = ViewModelProvider(
+            this,
+            PhotoGalleryViewModel.Factory(app.container.photoRepository)
+        )[PhotoGalleryViewModel::class.java]
+
+        shareViewModel = ViewModelProvider(
+            this,
+            ShareViewModel.Factory(app, app.container.appDao)
+        )[ShareViewModel::class.java]
+
+        downloaderViewModel = ViewModelProvider(
+            this,
+            DownloaderViewModel.Factory(app, app.container.appDao) {
+                viewModel.refreshLibrary()
+            }
+        )[DownloaderViewModel::class.java]
+
+        cameraViewModel = ViewModelProvider(
+            this,
+            CameraViewModel.Factory(app, app.container.appDao) {
+                viewModel.refreshLibrary()
+            }
+        )[CameraViewModel::class.java]
+
+        handleIncomingIntent(intent)
+
+        setContent {
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val locale = remember(settings.language) {
+                Locale.forLanguageTag(settings.language.code)
+            }
+            val localizedContext = remember(locale) {
+                createLocalizedContext(this@MainActivity, locale)
+            }
+            val layoutDir = if (settings.language == AppLanguage.URDU) {
+                LayoutDirection.Rtl
+            } else {
+                LayoutDirection.Ltr
+            }
+
+            CompositionLocalProvider(
+                LocalContext provides localizedContext,
+                LocalConfiguration provides localizedContext.resources.configuration,
+                LocalLayoutDirection provides layoutDir,
+                LocalActivityResultRegistryOwner provides this@MainActivity,
+                LocalOnBackPressedDispatcherOwner provides this@MainActivity
+            ) {
+                WaqasPlayerTheme(
+                    themeMode = settings.themeMode,
+                    language = settings.language
+                ) {
+                    WaqasPlayerRoot(
+                        activity = this@MainActivity,
+                        viewModel = viewModel,
+                        photoViewModel = photoViewModel,
+                        shareViewModel = shareViewModel,
+                        downloaderViewModel = downloaderViewModel,
+                        cameraViewModel = cameraViewModel,
+                        isInPipMode = inPipMode.value,
+                        onEnterPip = { enterVideoPipMode() },
+                        onPendingDeleteSet = { pendingDeleteItem = it },
+                        getPendingDelete = { pendingDeleteItem },
+                        clearPendingDelete = { pendingDeleteItem = null },
+                        onPendingPhotosDeleteSet = { pendingDeletePhotos = it },
+                        getPendingPhotosDelete = { pendingDeletePhotos },
+                        clearPendingPhotosDelete = { pendingDeletePhotos = emptyList() }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val pState = viewModel.playerState.value
+        val cfg = viewModel.settings.value
+        if (cfg.autoPipEnabled && pState.isPlayerScreenOpen && pState.isPlaying) {
+            enterVideoPipMode()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipMode.value = isInPictureInPictureMode
+    }
+
+    private fun enterVideoPipMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            val state = viewModel.playerState.value
+            val aspect = if (state.videoWidth > 0 && state.videoHeight > 0) {
+                val ratio = state.videoWidth.toFloat() / state.videoHeight.toFloat()
+                when {
+                    ratio > 2.3f -> Rational(23, 10)
+                    ratio < 0.45f -> Rational(45, 100)
+                    else -> Rational(state.videoWidth, state.videoHeight)
+                }
+            } else {
+                Rational(16, 9)
+            }
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(aspect)
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(CameraRecordingService.EXTRA_OPEN_CAMERA, false)) {
+            cameraViewModel.openCameraScreen()
+            return
+        }
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                intent.data?.let { uri ->
+                    viewModel.playExternalUri(uri, intent.type)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                streamUri?.let { uri ->
+                    viewModel.playExternalUri(uri, intent.type)
+                }
+            }
+        }
+    }
+
+    private fun createLocalizedContext(base: Context, locale: Locale): Context {
+        val config = Configuration(base.resources.configuration)
+        config.setLocale(locale)
+        config.setLayoutDirection(locale)
+        val configContext = base.createConfigurationContext(config)
+        return object : ContextWrapper(base) {
+            override fun getResources(): Resources = configContext.resources
+            override fun getAssets(): AssetManager = configContext.assets
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun WaqasPlayerRoot(
+    activity: ComponentActivity,
+    viewModel: MainViewModel,
+    photoViewModel: PhotoGalleryViewModel,
+    shareViewModel: ShareViewModel,
+    downloaderViewModel: DownloaderViewModel,
+    cameraViewModel: CameraViewModel,
+    isInPipMode: Boolean,
+    onEnterPip: () -> Unit,
+    onPendingDeleteSet: (MediaItemModel) -> Unit,
+    getPendingDelete: () -> MediaItemModel?,
+    clearPendingDelete: () -> Unit,
+    onPendingPhotosDeleteSet: (List<PhotoItem>) -> Unit,
+    getPendingPhotosDelete: () -> List<PhotoItem>,
+    clearPendingPhotosDelete: () -> Unit
+) {
+    val context = LocalContext.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val playerState by viewModel.playerState.collectAsStateWithLifecycle()
+    val allVideos by viewModel.allVideos.collectAsStateWithLifecycle()
+    val privateVideos by viewModel.privateVideos.collectAsStateWithLifecycle()
+    val continueWatching by viewModel.continueWatching.collectAsStateWithLifecycle()
+    val recentVideos by viewModel.recentVideos.collectAsStateWithLifecycle()
+    val favoriteVideos by viewModel.favoriteVideos.collectAsStateWithLifecycle()
+    val folders by viewModel.folders.collectAsStateWithLifecycle()
+    val audioTracks by viewModel.audioTracks.collectAsStateWithLifecycle()
+    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val hasPin by viewModel.hasPin.collectAsStateWithLifecycle()
+    val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val requiredPermissions = remember {
+        buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_VIDEO)
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }.toTypedArray()
+    }
+
+    val mediaPermissionCheck = {
+        val videoGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+        videoGranted
+    }
+
+    val audioPermissions = remember {
+        buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }.toTypedArray()
+    }
+
+    val audioPermissionCheck = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    var hasAudioPermission by remember { mutableStateOf(audioPermissionCheck()) }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val granted = audioPermissionCheck()
+        hasAudioPermission = granted
+        if (granted) {
+            viewModel.refreshLibrary()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasAudioPermission = audioPermissionCheck()
+        viewModel.onPermissionStatusChanged(mediaPermissionCheck())
+    }
+
+    LaunchedEffect(Unit) {
+        val granted = mediaPermissionCheck()
+        hasAudioPermission = audioPermissionCheck()
+        viewModel.onPermissionStatusChanged(granted)
+        if (!granted) {
+            kotlinx.coroutines.delay(450)
+            permissionLauncher.launch(requiredPermissions)
+        }
+    }
+
+    // SAF picker for external video/audio/USB/SD card
+    val openMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                activity.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            viewModel.playExternalUri(uri)
+        }
+    }
+
+    // SAF picker for external SRT / ASS / SSA / VTT subtitles
+    val openSubtitleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            var name = uri.lastPathSegment?.substringAfterLast('/') ?: "subtitle.srt"
+            runCatching {
+                activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) c.getString(idx)?.let { name = it }
+                        }
+                    }
+            }
+            viewModel.playbackController.loadExternalSubtitle(uri, name)
+        }
+    }
+
+    // Scoped storage delete request launcher (Android 11+)
+    val deleteRequestLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val pending = getPendingDelete()
+        clearPendingDelete()
+        if (result.resultCode == android.app.Activity.RESULT_OK && pending != null) {
+            viewModel.onSystemDeleteCompleted(pending)
+        }
+    }
+
+    fun shareItem(item: MediaItemModel) {
+        runCatching {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = item.mimeType.ifBlank { if (item.isVideo) "video/*" else "audio/*" }
+                putExtra(Intent.EXTRA_STREAM, item.uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(sendIntent, "Share ${item.title}"))
+        }.onFailure {
+            viewModel.showToast("Unable to share this file")
+        }
+    }
+
+    fun launchSystemDeleteApproval(item: MediaItemModel) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                onPendingDeleteSet(item)
+                val pi = MediaStore.createDeleteRequest(activity.contentResolver, listOf(item.uri))
+                deleteRequestLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            }.onFailure {
+                clearPendingDelete()
+                viewModel.showToast("Android denied deleting this file")
+            }
+        } else {
+            viewModel.showToast("Permission required to delete this file")
+        }
+    }
+
+    val photoUiState by photoViewModel.uiState.collectAsStateWithLifecycle()
+    val allPhotos by photoViewModel.allPhotos.collectAsStateWithLifecycle()
+    val favoritePhotos by photoViewModel.favoritePhotos.collectAsStateWithLifecycle()
+    val photoAlbums by photoViewModel.albums.collectAsStateWithLifecycle()
+    val isScanningPhotos by photoViewModel.isScanning.collectAsStateWithLifecycle()
+
+    val photoPermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
+    val photoPermissionCheck = {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    val photoPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        photoViewModel.onPermissionChanged(photoPermissionCheck())
+    }
+
+    // Scoped storage delete request launcher for photos (Android 11+)
+    val photoDeleteRequestLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val pending = getPendingPhotosDelete()
+        clearPendingPhotosDelete()
+        if (result.resultCode == android.app.Activity.RESULT_OK && pending.isNotEmpty()) {
+            photoViewModel.onSystemDeleteCompleted(pending)
+        }
+    }
+
+    fun sharePhotos(photos: List<PhotoItem>) {
+        if (photos.isEmpty()) return
+        runCatching {
+            val intent = if (photos.size == 1) {
+                val p = photos.first()
+                Intent(Intent.ACTION_SEND).apply {
+                    type = p.mimeType.ifBlank { "image/*" }
+                    putExtra(Intent.EXTRA_STREAM, p.uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = "image/*"
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(photos.map { it.uri }))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            activity.startActivity(Intent.createChooser(intent, "Share Photo(s)"))
+        }.onFailure {
+            photoViewModel.showToast("Unable to share selected photo(s)")
+        }
+    }
+
+    fun launchPhotoDeleteApproval(photos: List<PhotoItem>) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                onPendingPhotosDeleteSet(photos)
+                val pi = MediaStore.createDeleteRequest(activity.contentResolver, photos.map { it.uri })
+                photoDeleteRequestLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            }.onFailure {
+                clearPendingPhotosDelete()
+                photoViewModel.showToast("Android denied deleting selected photo(s)")
+            }
+        } else {
+            photoViewModel.showToast("Permission required to delete photo(s)")
+        }
+    }
+
+    // Show Snackbar toasts
+    LaunchedEffect(uiState.toastMessage) {
+        val msg = uiState.toastMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearToast()
+        }
+    }
+
+    // Full-screen Photo Viewer (Home -> Photos Gallery -> Full-screen Photo Viewer)
+    if (photoUiState.isGalleryOpen && photoUiState.isViewerOpen) {
+        PhotoViewerScreen(
+            photos = photoUiState.viewerPhotos,
+            initialIndex = photoUiState.viewerStartIndex,
+            onClose = { photoViewModel.closeViewer() },
+            onToggleFavorite = { photoViewModel.toggleFavorite(it) },
+            onShare = { sharePhotos(listOf(it)) },
+            onDelete = { photoViewModel.requestDelete(listOf(it)) }
+        )
+        if (photoUiState.showDeleteDialog && photoUiState.pendingDeletePhotos.isNotEmpty()) {
+            DeleteConfirmDialog(
+                itemName = photoUiState.pendingDeletePhotos.first().displayName,
+                onConfirm = { photoViewModel.confirmDelete { launchPhotoDeleteApproval(it) } },
+                onDismiss = { photoViewModel.dismissDeleteDialog() }
+            )
+        }
+        return
+    }
+
+    // Dedicated Full-screen Photo Gallery Page (strictly PHOTOS ONLY, zero videos)
+    if (photoUiState.isGalleryOpen) {
+        LaunchedEffect(Unit) {
+            val granted = photoPermissionCheck()
+            photoViewModel.onPermissionChanged(granted)
+            if (!granted) {
+                photoPermissionLauncher.launch(photoPermissions)
+            }
+        }
+        PhotoGalleryScreen(
+            uiState = photoUiState,
+            allPhotos = allPhotos,
+            favoritePhotos = favoritePhotos,
+            albums = photoAlbums,
+            isScanning = isScanningPhotos,
+            onCloseGallery = { photoViewModel.closeGallery() },
+            onRequestPermission = { photoPermissionLauncher.launch(photoPermissions) },
+            onRefresh = { photoViewModel.refreshPhotos() },
+            onSelectTab = { photoViewModel.selectTab(it) },
+            onOpenAlbum = { photoViewModel.openAlbum(it) },
+            onPhotoClick = { list, index -> photoViewModel.openViewer(list, index) },
+            onPhotoLongClick = { photoViewModel.toggleSelection(it) },
+            onSelectAll = { photoViewModel.selectAll(it) },
+            onClearSelection = { photoViewModel.clearSelection() },
+            onSharePhotos = { sharePhotos(it) },
+            onFavoriteSelected = { photoViewModel.favoriteSelected(it) },
+            onRequestDelete = { photoViewModel.requestDelete(it) },
+            onConfirmDelete = { photoViewModel.confirmDelete { launchPhotoDeleteApproval(it) } },
+            onDismissDelete = { photoViewModel.dismissDeleteDialog() },
+            onClearToast = { photoViewModel.clearToast() }
+        )
+        return
+    }
+
+    // Camera Video Recorder state, permissions & delete launcher
+    val cameraUiState by cameraViewModel.uiState.collectAsStateWithLifecycle()
+    val cameraRecordings by cameraViewModel.recordings.collectAsStateWithLifecycle()
+
+    val cameraPermissions = remember {
+        buildList {
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.toTypedArray()
+    }
+
+    val refreshCameraPermissions = {
+        val hasCam = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasMic = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+        cameraViewModel.updatePermissions(hasCam, hasMic, hasNotif)
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshCameraPermissions()
+    }
+
+    val cameraDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            cameraViewModel.onSystemDeleteCompleted()
+        }
+    }
+
+    val openCameraRecorderAction = {
+        refreshCameraPermissions()
+        cameraViewModel.openCameraScreen()
+    }
+
+    // Full-screen Camera Video Recorder Page
+    if (cameraUiState.isScreenOpen) {
+        LaunchedEffect(Unit) {
+            refreshCameraPermissions()
+        }
+        CameraRecorderScreen(
+            uiState = cameraUiState,
+            recordings = cameraRecordings,
+            onClose = { cameraViewModel.closeCameraScreen() },
+            onRequestPermissions = { cameraPermissionLauncher.launch(cameraPermissions) },
+            onAttachPreview = { owner, view -> cameraViewModel.attachPreview(owner, view) },
+            onPreviewStopped = { cameraViewModel.onPreviewStopped() },
+            onStartRecording = { cameraViewModel.startRecording() },
+            onPauseOrResume = { cameraViewModel.pauseOrResumeRecording() },
+            onStopRecording = { cameraViewModel.stopRecording() },
+            onCapturePhoto = { cameraViewModel.capturePhoto() },
+            onSwitchCamera = { cameraViewModel.switchCamera() },
+            onToggleTorch = { cameraViewModel.toggleTorch() },
+            onToggleMic = { cameraViewModel.toggleMic() },
+            onSetZoom = { cameraViewModel.setZoom(it) },
+            onSetResolution = { cameraViewModel.setResolution(it) },
+            onSetFps = { cameraViewModel.setFps(it) },
+            onSetQualityLevel = { cameraViewModel.setQualityLevel(it) },
+            onSetSaveLocation = { cameraViewModel.setSaveLocation(it) },
+            onShowRecordings = { cameraViewModel.setShowRecordings(it) },
+            onRefreshRecordings = { cameraViewModel.refreshRecordings() },
+            onPlayRecording = { item ->
+                cameraViewModel.closeCameraScreen()
+                viewModel.playExternalUri(item.uri, item.mimeType)
+            },
+            onShareRecording = { item ->
+                runCatching {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = item.mimeType.ifBlank { "video/mp4" }
+                        putExtra(Intent.EXTRA_STREAM, item.uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    activity.startActivity(Intent.createChooser(intent, "Share ${item.displayName}"))
+                }.onFailure {
+                    viewModel.showToast("Unable to share recording")
+                }
+            },
+            onToggleFavorite = { cameraViewModel.toggleFavorite(it) },
+            onRenameRecording = { item, newName -> cameraViewModel.renameRecording(item, newName) },
+            onDeleteRecording = { item ->
+                cameraViewModel.deleteRecording(item) { uri, _ ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        runCatching {
+                            val pi = MediaStore.createDeleteRequest(activity.contentResolver, listOf(uri))
+                            cameraDeleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                        }.onFailure {
+                            viewModel.showToast("Android denied deleting this recording")
+                        }
+                    }
+                }
+            },
+            onClearMessages = { cameraViewModel.clearMessages() }
+        )
+        return
+    }
+
+    // Full-screen video player overlay
+    if (playerState.isPlayerScreenOpen && playerState.currentItem != null) {
+        VideoPlayerScreen(
+            activity = activity,
+            controller = viewModel.playbackController,
+            playerState = playerState,
+            settings = settings,
+            isInPipMode = isInPipMode,
+            onClose = { viewModel.playbackController.closePlayerUi(settings.backgroundPlaybackEnabled) },
+            onEnterPip = onEnterPip,
+            onMinimizeFloating = { viewModel.playbackController.minimizeToFloating() },
+            onBackgroundAudio = {
+                viewModel.playbackController.switchToBackgroundAudio()
+                viewModel.setDestination(MainDestination.AUDIO)
+            },
+            onPickSubtitleFile = {
+                openSubtitleLauncher.launch(arrayOf("*/*"))
+            },
+            onUpdateSubtitleStyle = { viewModel.setSubtitleStyle(it) }
+        )
+        return
+    }
+
+    // Full-screen Music Player overlay
+    if (playerState.isFullMusicPlayerOpen && playerState.currentItem != null) {
+        val currentTrack = playerState.currentItem!!
+        val isTrackFavorite = audioTracks.firstOrNull { it.uriString == currentTrack.uriString }?.isFavorite
+            ?: allVideos.firstOrNull { it.uriString == currentTrack.uriString }?.isFavorite
+            ?: currentTrack.isFavorite
+        FullMusicPlayerScreen(
+            playerState = playerState,
+            isFavorite = isTrackFavorite,
+            onClose = { viewModel.playbackController.closeFullMusicPlayer() },
+            onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
+            onNext = { viewModel.playbackController.playNext() },
+            onPrevious = { viewModel.playbackController.playPrevious() },
+            onSeek = { viewModel.playbackController.seekTo(it) },
+            onToggleShuffle = { viewModel.playbackController.toggleShuffle() },
+            onCycleRepeat = { viewModel.playbackController.cycleRepeatMode() },
+            onSpeedChange = { viewModel.playbackController.setPlaybackSpeed(it) },
+            onSleepTimer = { viewModel.playbackController.setSleepTimerMinutes(it) },
+            onToggleFavorite = { viewModel.toggleFavorite(currentTrack.copy(isFavorite = isTrackFavorite)) },
+            onAddToPlaylist = { viewModel.openAddToPlaylistDialog(currentTrack) },
+            onPlayQueueIndex = { viewModel.playbackController.playQueueIndex(it) },
+            onRemoveQueueIndex = { viewModel.playbackController.removeFromQueue(it) },
+            onStop = { viewModel.playbackController.stopPlayback() }
+        )
+        val dialogItemOverlay = uiState.activeItemForDialog
+        if (uiState.showCreatePlaylistDialog) {
+            CreatePlaylistDialog(
+                onConfirm = { viewModel.createPlaylist(it) },
+                onDismiss = { viewModel.dismissDialogs() }
+            )
+        }
+        if (uiState.showAddToPlaylistDialog && dialogItemOverlay != null) {
+            AddToPlaylistDialog(
+                playlists = playlists,
+                onSelect = { plId -> viewModel.addItemToPlaylist(plId, dialogItemOverlay) },
+                onCreateNew = { viewModel.setShowCreatePlaylistDialog(true) },
+                onDismiss = { viewModel.dismissDialogs() }
+            )
+        }
+        return
+    }
+
+    val openPhotoGalleryAction = {
+        val granted = photoPermissionCheck()
+        photoViewModel.onPermissionChanged(granted)
+        photoViewModel.openGallery()
+    }
+
+    val navItems = listOf(
+        Triple(MainDestination.VIDEOS, R.string.nav_videos, Icons.Rounded.VideoLibrary),
+        Triple(MainDestination.PHOTOS, R.string.nav_photos, Icons.Rounded.PhotoLibrary),
+        Triple(MainDestination.AUDIO, R.string.nav_music, Icons.Rounded.Audiotrack),
+        Triple(MainDestination.DOWNLOADER, R.string.nav_downloader, Icons.Rounded.Download),
+        Triple(MainDestination.SHARE, R.string.nav_share, Icons.Rounded.SwapHoriz)
+    )
+    val railItems = listOf(
+        Triple(MainDestination.VIDEOS, R.string.nav_videos, Icons.Rounded.VideoLibrary),
+        Triple(MainDestination.PHOTOS, R.string.nav_photos, Icons.Rounded.PhotoLibrary),
+        Triple(MainDestination.AUDIO, R.string.nav_music, Icons.Rounded.Audiotrack),
+        Triple(MainDestination.CAMERA, R.string.nav_camera, Icons.Rounded.Videocam),
+        Triple(MainDestination.FOLDERS, R.string.nav_folders, Icons.Rounded.Folder),
+        Triple(MainDestination.DOWNLOADER, R.string.nav_downloader, Icons.Rounded.Download),
+        Triple(MainDestination.SHARE, R.string.nav_share, Icons.Rounded.SwapHoriz),
+        Triple(MainDestination.SETTINGS, R.string.nav_settings, Icons.Rounded.Settings)
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpanded = maxWidth >= 600.dp
+
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!isExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .background(MaterialTheme.colorScheme.surface)
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                    ) {
+                        if (playerState.currentItem != null && !playerState.isFloatingMiniMode && uiState.destination != MainDestination.AUDIO) {
+                            PersistentMiniPlayer(
+                                playerState = playerState,
+                                onExpand = {
+                                    if (playerState.currentItem?.isVideo == true && !playerState.isAudioOnlyMode) {
+                                        viewModel.playbackController.openPlayerScreen()
+                                    } else {
+                                        viewModel.playbackController.openFullMusicPlayer()
+                                    }
+                                },
+                                onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
+                                onNext = { viewModel.playbackController.playNext() },
+                                onStop = { viewModel.playbackController.stopPlayback() }
+                            )
+                        }
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            navItems.forEach { (dest, labelRes, icon) ->
+                                NavigationBarItem(
+                                    selected = uiState.destination == dest,
+                                    onClick = {
+                                        if (dest == MainDestination.PHOTOS) {
+                                            openPhotoGalleryAction()
+                                        } else {
+                                            viewModel.setDestination(dest)
+                                        }
+                                    },
+                                    icon = { Icon(icon, contentDescription = stringResource(labelRes)) },
+                                    label = { Text(stringResource(labelRes), maxLines = 1) },
+                                    modifier = Modifier.testTag("nav_${dest.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isExpanded) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxHeight()
+                    ) {
+                        railItems.forEach { (dest, labelRes, icon) ->
+                            NavigationRailItem(
+                                selected = uiState.destination == dest,
+                                onClick = {
+                                    when (dest) {
+                                        MainDestination.PHOTOS -> openPhotoGalleryAction()
+                                        MainDestination.CAMERA -> openCameraRecorderAction()
+                                        else -> viewModel.setDestination(dest)
+                                    }
+                                },
+                                icon = { Icon(icon, contentDescription = stringResource(labelRes)) },
+                                label = { Text(stringResource(labelRes), maxLines = 1) },
+                                modifier = Modifier.testTag("rail_${dest.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    when (uiState.destination) {
+                        MainDestination.VIDEOS, MainDestination.PHOTOS, MainDestination.CAMERA -> {
+                            HomeLibraryScreen(
+                                uiState = uiState,
+                                settings = settings,
+                                allVideos = allVideos,
+                                continueWatching = continueWatching,
+                                recentVideos = recentVideos,
+                                favoriteVideos = favoriteVideos,
+                                playlists = playlists,
+                                isScanning = isScanning,
+                                isExpandedScreen = isExpanded,
+                                onSelectTab = { viewModel.setTab(it) },
+                                onSearchToggle = { viewModel.setSearchActive(it) },
+                                onSearchQueryChange = { viewModel.updateSearchQuery(it) },
+                                onOpenSort = { viewModel.setShowSortSheet(true) },
+                                onToggleLayout = { viewModel.toggleGridLayout() },
+                                onRefresh = { viewModel.refreshLibrary() },
+                                onOpenFilePicker = { openMediaLauncher.launch(arrayOf("video/*", "audio/*")) },
+                                onOpenPhotoGallery = openPhotoGalleryAction,
+                                onOpenCameraRecorder = openCameraRecorderAction,
+                                isCameraRecordingActive = cameraUiState.recordingState == RecordingState.RECORDING ||
+                                    cameraUiState.recordingState == RecordingState.PAUSED,
+                                onOpenPrivateFolder = { viewModel.setDestination(MainDestination.PRIVATE) },
+                                onOpenSettings = { viewModel.setDestination(MainDestination.SETTINGS) },
+                                onOpenFolders = { viewModel.setDestination(MainDestination.FOLDERS) },
+                                onRequestPermission = { permissionLauncher.launch(requiredPermissions) },
+                                onPlayVideo = { item, queue -> viewModel.playVideo(item, queue) },
+                                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                                onShare = { shareItem(it) },
+                                onRename = { viewModel.openRenameDialog(it) },
+                                onDelete = { viewModel.openDeleteDialog(it) },
+                                onInfo = { viewModel.openInfoDialog(it) },
+                                onAddPlaylist = { viewModel.openAddToPlaylistDialog(it) },
+                                onAddQueue = { viewModel.playbackController.addToQueue(it) },
+                                onPlayAudio = { item, queue -> viewModel.playAsAudio(item, queue) },
+                                onMovePrivate = { viewModel.moveToPrivate(it) },
+                                onCreatePlaylist = { viewModel.setShowCreatePlaylistDialog(true) },
+                                onOpenPlaylist = { viewModel.openPlaylist(it) },
+                                onDeletePlaylist = { viewModel.deletePlaylist(it) },
+                                onRemoveFromPlaylist = { plId, uri -> viewModel.removeItemFromPlaylist(plId, uri) }
+                            )
+                        }
+                        MainDestination.FOLDERS -> {
+                            FoldersScreen(
+                                folders = folders,
+                                allVideos = allVideos,
+                                selectedFolder = uiState.selectedFolder,
+                                onSelectFolder = { viewModel.openFolder(it) },
+                                onOpenFilePicker = { openMediaLauncher.launch(arrayOf("video/*", "audio/*")) },
+                                onPlayVideo = { item, queue -> viewModel.playVideo(item, queue) },
+                                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                                onShare = { shareItem(it) },
+                                onRename = { viewModel.openRenameDialog(it) },
+                                onDelete = { viewModel.openDeleteDialog(it) },
+                                onInfo = { viewModel.openInfoDialog(it) },
+                                onAddPlaylist = { viewModel.openAddToPlaylistDialog(it) },
+                                onAddQueue = { viewModel.playbackController.addToQueue(it) },
+                                onPlayAudio = { item, queue -> viewModel.playAsAudio(item, queue) },
+                                onMovePrivate = { viewModel.moveToPrivate(it) },
+                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
+                            )
+                        }
+                        MainDestination.DOWNLOADER -> {
+                            DownloaderScreen(
+                                viewModel = downloaderViewModel,
+                                onOpenInPlayer = { dl ->
+                                    val targetUri = when {
+                                        dl.savedUriString.isNotBlank() -> Uri.parse(dl.savedUriString)
+                                        dl.savedAbsolutePath.isNotBlank() -> Uri.fromFile(java.io.File(dl.savedAbsolutePath))
+                                        else -> null
+                                    }
+                                    if (targetUri != null) {
+                                        viewModel.playExternalUri(targetUri, dl.mimeType)
+                                    } else {
+                                        viewModel.showToast("Saved file could not be located")
+                                    }
+                                },
+                                onShareDownloaded = { dl ->
+                                    val targetUri = when {
+                                        dl.savedUriString.startsWith("content://") -> Uri.parse(dl.savedUriString)
+                                        dl.savedAbsolutePath.isNotBlank() -> {
+                                            val file = java.io.File(dl.savedAbsolutePath)
+                                            runCatching {
+                                                androidx.core.content.FileProvider.getUriForFile(
+                                                    activity,
+                                                    "${activity.packageName}.fileprovider",
+                                                    file
+                                                )
+                                            }.getOrNull()
+                                        }
+                                        dl.savedUriString.isNotBlank() -> {
+                                            val parsed = Uri.parse(dl.savedUriString)
+                                            if (parsed.scheme == "file" && parsed.path != null) {
+                                                runCatching {
+                                                    androidx.core.content.FileProvider.getUriForFile(
+                                                        activity,
+                                                        "${activity.packageName}.fileprovider",
+                                                        java.io.File(parsed.path!!)
+                                                    )
+                                                }.getOrNull()
+                                            } else parsed
+                                        }
+                                        else -> null
+                                    }
+                                    if (targetUri != null) {
+                                        runCatching {
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = dl.mimeType.ifBlank { if (dl.isAudioOnly) "audio/*" else "video/*" }
+                                                putExtra(Intent.EXTRA_STREAM, targetUri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            activity.startActivity(Intent.createChooser(intent, "Share ${dl.fileName}"))
+                                        }.onFailure {
+                                            viewModel.showToast("Unable to share downloaded file")
+                                        }
+                                    } else {
+                                        viewModel.showToast("Downloaded file could not be located for sharing")
+                                    }
+                                },
+                                onOpenSettings = { viewModel.setDestination(MainDestination.SETTINGS) }
+                            )
+                        }
+                        MainDestination.AUDIO -> {
+                            LaunchedEffect(Unit) {
+                                hasAudioPermission = audioPermissionCheck()
+                            }
+                            AudioPlayerScreen(
+                                tracks = audioTracks,
+                                playlists = playlists,
+                                playerState = playerState,
+                                hasAudioPermission = hasAudioPermission,
+                                onRequestPermission = { audioPermissionLauncher.launch(audioPermissions) },
+                                onRefresh = { viewModel.refreshLibrary() },
+                                onPlayTrack = { item, queue ->
+                                    viewModel.playbackController.playItem(
+                                        item = item,
+                                        queue = queue,
+                                        audioOnly = true,
+                                        openPlayerScreen = false
+                                    )
+                                    viewModel.playbackController.openFullMusicPlayer()
+                                },
+                                onPlayShuffled = { queue ->
+                                    viewModel.playbackController.playShuffled(queue)
+                                },
+                                onOpenFullPlayer = { viewModel.playbackController.openFullMusicPlayer() },
+                                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                                onAddToQueue = { viewModel.playbackController.addToQueue(it) },
+                                onAddToPlaylist = { viewModel.openAddToPlaylistDialog(it) },
+                                onCreatePlaylist = { viewModel.setShowCreatePlaylistDialog(true) },
+                                onDeletePlaylist = { viewModel.deletePlaylist(it) },
+                                onRemoveFromPlaylist = { plId, uri -> viewModel.removeItemFromPlaylist(plId, uri) }
+                            )
+                        }
+                        MainDestination.SHARE -> {
+                            ShareRootScreen(
+                                viewModel = shareViewModel,
+                                onOpenSettings = { viewModel.setDestination(MainDestination.SETTINGS) }
+                            )
+                        }
+                        MainDestination.PRIVATE -> {
+                            PrivateFolderScreen(
+                                hasPin = hasPin,
+                                isUnlocked = uiState.isPrivateUnlocked,
+                                privateVideos = privateVideos,
+                                onSavePin = { viewModel.savePin(it) },
+                                onVerifyPin = { viewModel.verifyPin(it) },
+                                onLockFolder = { viewModel.lockPrivateFolder() },
+                                onPlayVideo = { item, queue -> viewModel.playVideo(item, queue) },
+                                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                                onShare = { shareItem(it) },
+                                onRename = { viewModel.openRenameDialog(it) },
+                                onDelete = { viewModel.openDeleteDialog(it) },
+                                onInfo = { viewModel.openInfoDialog(it) },
+                                onAddPlaylist = { viewModel.openAddToPlaylistDialog(it) },
+                                onAddQueue = { viewModel.playbackController.addToQueue(it) },
+                                onPlayAudio = { item, queue -> viewModel.playAsAudio(item, queue) },
+                                onRestore = { viewModel.restoreFromPrivate(it) },
+                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
+                            )
+                        }
+                        MainDestination.SETTINGS -> {
+                            SettingsScreen(
+                                settings = settings,
+                                onEngineChange = { viewModel.setEngine(it) },
+                                onDecoderChange = { viewModel.setDecoderMode(it) },
+                                onSpeedChange = { viewModel.setDefaultSpeed(it) },
+                                onGesturesChange = { viewModel.setGesturesEnabled(it) },
+                                onBackgroundAudioChange = { viewModel.setBackgroundPlayback(it) },
+                                onAutoPipChange = { viewModel.setAutoPip(it) },
+                                onThemeChange = { viewModel.setThemeMode(it) },
+                                onLanguageChange = { viewModel.setLanguage(it) },
+                                onSubtitleStyleChange = { viewModel.setSubtitleStyle(it) },
+                                onRefreshLibrary = { viewModel.refreshLibrary(); viewModel.showToast("Scanning media…") },
+                                onClearHistory = { viewModel.clearHistory() },
+                                onOpenPermissions = {
+                                    runCatching {
+                                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                            data = Uri.fromParts("package", activity.packageName, null)
+                                        }
+                                        activity.startActivity(intent)
+                                    }
+                                },
+                                onOpenPrivateFolder = { viewModel.setDestination(MainDestination.PRIVATE) },
+                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
+                            )
+                        }
+                    }
+
+                    // Draggable In-App Floating Video Window
+                    if (playerState.isFloatingMiniMode && playerState.currentItem != null) {
+                        var offsetX by remember { mutableFloatStateOf(24f) }
+                        var offsetY by remember { mutableFloatStateOf(200f) }
+
+                        Surface(
+                            modifier = Modifier
+                                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                                .width(220.dp)
+                                .height(132.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .pointerInput(Unit) {
+                                    detectDragGestures { change, dragAmount ->
+                                        change.consume()
+                                        offsetX += dragAmount.x
+                                        offsetY += dragAmount.y
+                                    }
+                                },
+                            color = Color.Black,
+                            shadowElevation = 10.dp,
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                if (playerState.activeEngine == PlaybackEngine.MEDIA3) {
+                                    val exo = remember(playerState.activeEngine) {
+                                        viewModel.playbackController.getActiveExoPlayer()
+                                    }
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            PlayerView(ctx).apply {
+                                                useController = false
+                                                player = exo
+                                                layoutParams = ViewGroup.LayoutParams(
+                                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                                )
+                                            }
+                                        },
+                                        update = { it.player = exo },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            VLCVideoLayout(ctx).apply {
+                                                viewModel.playbackController.attachVlcLayout(this)
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .background(Color.Black.copy(alpha = 0.55f)),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(onClick = { viewModel.playbackController.openPlayerScreen() }) {
+                                        Icon(Icons.Rounded.OpenInFull, contentDescription = "Expand", tint = Color.White, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(onClick = { viewModel.playbackController.stopPlayback() }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { viewModel.playbackController.togglePlayPause() },
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(topEnd = 10.dp))
+                                ) {
+                                    Icon(
+                                        imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play/Pause",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dialogs
+    if (uiState.showSortSheet) {
+        SortDialog(
+            currentField = settings.sortField,
+            currentDirection = settings.sortDirection,
+            onApply = { f, d -> viewModel.updateSort(f, d) },
+            onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+
+    if (uiState.showInfoDialog) {
+        VideoInfoDialog(
+            details = uiState.infoDialogDetails,
+            onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+
+    val dialogItem = uiState.activeItemForDialog
+    if (uiState.showRenameDialog && dialogItem != null) {
+        RenameMediaDialog(
+            currentName = dialogItem.fileName,
+            onConfirm = { newName -> viewModel.confirmRename(newName) },
+            onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+
+    if (uiState.showDeleteDialog && dialogItem != null) {
+        DeleteConfirmDialog(
+            itemName = dialogItem.fileName,
+            onConfirm = { viewModel.confirmDelete { launchSystemDeleteApproval(it) } },
+            onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+
+    if (uiState.showCreatePlaylistDialog) {
+        CreatePlaylistDialog(
+            onConfirm = { viewModel.createPlaylist(it) },
+            onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+
+    if (uiState.showAddToPlaylistDialog && dialogItem != null) {
+        AddToPlaylistDialog(
+            playlists = playlists,
+            onSelect = { plId -> viewModel.addItemToPlaylist(plId, dialogItem) },
+            onCreateNew = {
+                viewModel.setShowCreatePlaylistDialog(true)
+            },
+            onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+}
