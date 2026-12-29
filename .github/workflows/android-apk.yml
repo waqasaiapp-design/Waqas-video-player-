@@ -1,4 +1,4 @@
-name: Build Android Debug APK
+name: Build & Auto-Publish WAQAS VIDEO PLAYER APK
 
 on:
   push:
@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-debug-apk:
-    name: Build waqas-player-debug.apk
+  build-and-publish-apk:
+    name: Build, Verify & Publish waqas-player-debug.apk
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -70,12 +70,11 @@ jobs:
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
 
-          # Detect compileSdk and targetSdk from app/build.gradle.kts (currently 37 / 37.0.0)
-          echo "Installing platform-tools, build-tools;37.0.0, and compileSdk 37..."
-          "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;37.0.0" "platforms;android-37.0" \
-            || "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;37.0.0" "platforms;android-37"
+          COMPILE_SDK="$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+' || echo '37')"
+          echo "Detected compileSdk=$COMPILE_SDK"
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;${COMPILE_SDK}.0.0" "platforms;android-${COMPILE_SDK}.0" \
+            || "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "build-tools;${COMPILE_SDK}.0.0" "platforms;android-${COMPILE_SDK}"
 
-          echo "Installed SDK platforms and build-tools:"
           ls -la "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
 
       - name: Set up Gradle
@@ -84,47 +83,50 @@ jobs:
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
 
-      - name: Restore debug.keystore from debug.keystore.base64
+      - name: Restore consistent debug.keystore from debug.keystore.base64
         run: |
+          set -euo pipefail
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               tr -d '\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
             else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              echo "ERROR: debug.keystore.base64 is missing — refusing to generate an incompatible random signing key!"
+              exit 1
             fi
           fi
           ls -lh debug.keystore
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Owner:|SHA256:" || true
+
+      - name: Run unit & Robolectric tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Debug APK
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Prepare and verify exact APK
+      - name: Prepare & strictly verify waqas-player-debug.apk
+        id: verify
         run: |
           set -euo pipefail
           SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$SRC_APK" ]; then
-            echo "Error: Generated APK not found at $SRC_APK"
+            echo "ERROR: Generated APK not found at $SRC_APK"
             exit 1
           fi
           mkdir -p build/artifact
           OUT_APK="build/artifact/waqas-player-debug.apk"
-          cp "$SRC_APK" "$OUT_APK"
+          cp -f "$SRC_APK" "$OUT_APK"
 
+          APK_SIZE="$(wc -c < "$OUT_APK" | tr -d ' ')"
+          APK_SHA256="$(sha256sum "$OUT_APK" | awk '{print $1}')"
           echo "=== File size & SHA-256 ==="
-          ls -l "$OUT_APK"
-          sha256sum "$OUT_APK"
+          echo "Size: $APK_SIZE bytes"
+          echo "SHA-256: $APK_SHA256"
 
           echo "=== ZIP integrity & structure check ==="
           python3 -c "
-          import zipfile, sys
+          import zipfile
           z = zipfile.ZipFile('$OUT_APK')
           bad = z.testzip()
           names = z.namelist()
@@ -144,14 +146,24 @@ jobs:
           echo "=== Package & version check ==="
           BADGING="$("$AAPT2" dump badging "$OUT_APK")"
           echo "$BADGING" | head -n 5
-          echo "$BADGING" | grep -q "name='com.aistudio.waqasplayer.wqsvdp'" || { echo "Wrong package name!"; exit 1; }
+          echo "$BADGING" | grep -q "name='com.aistudio.waqasplayer.wqsvdp'" || { echo "ERROR: Wrong package name!"; exit 1; }
+          VER_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
           VER_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
-          [ "${VER_CODE:-0}" -ge 5 ] || { echo "versionCode too low: ${VER_CODE:-none}"; exit 1; }
+          [ -n "$VER_NAME" ] || { echo "ERROR: Missing versionName!"; exit 1; }
+          [ "${VER_CODE:-0}" -ge 7 ] || { echo "ERROR: versionCode too low: ${VER_CODE:-none}"; exit 1; }
 
           echo "=== Signature & zipalign check ==="
-          "$APKSIGNER" verify --verbose "$OUT_APK"
-          "$ZIPALIGN" -c 4 "$OUT_APK"
-          echo "ALL APK VERIFICATION CHECKS PASSED"
+          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
+          echo "$CERT_OUT" | head -n 25
+          CERT_SHA256="$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')"
+          "$ZIPALIGN" -c -p 4 "$OUT_APK"
+
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_SHA256:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "ALL APK VERIFICATION CHECKS PASSED (v$VER_NAME / Build $VER_CODE)"
 
       - name: Upload waqas-player-debug.apk artifact
         uses: actions/upload-artifact@v4
@@ -161,18 +173,65 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish raw waqas-player-debug.apk to Release (direct Android download without ZIP)
-        continue-on-error: true
+      - name: Publish versioned GitHub Release (updates permanent Latest Release link)
         env:
           GH_TOKEN: ${{ github.token }}
+          VER_NAME: ${{ steps.verify.outputs.version_name }}
+          VER_CODE: ${{ steps.verify.outputs.version_code }}
+          APK_SIZE: ${{ steps.verify.outputs.apk_size }}
+          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="latest-debug"
+          TAG="v${VER_NAME}"
+          NOTES_FILE="$RUNNER_TEMP/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## WAQAS VIDEO PLAYER v${VER_NAME} (Build ${VER_CODE})
+
+          - **Package:** \`com.aistudio.waqasplayer.wqsvdp\`
+          - **versionCode:** ${VER_CODE}
+          - **APK Filename:** \`waqas-player-debug.apk\`
+          - **APK Size:** ${APK_SIZE} bytes
+          - **SHA-256:** \`${APK_SHA256}\`
+          - **Signing Cert SHA-256:** \`${CERT_SHA256}\`
+          - **Commit:** \`${{ github.sha }}\`
+
+          ### Permanent Download Links (Always Latest)
+          - **Latest Direct APK:** https://github.com/${REPO}/releases/latest/download/waqas-player-debug.apk
+          - **Latest Release Page:** https://github.com/${REPO}/releases/latest
+          - **Legacy Direct Link:** https://github.com/${REPO}/releases/download/latest-debug/waqas-player-debug.apk
+
+          All unit tests, ZIP integrity, Android manifest/DEX, package name, versionCode, APK v2 signature, and zipalign checks passed before publishing.
+          EOF
+
+          # 1. Create or update the versioned release and mark it as the official Latest Release (keeps history!)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" build/artifact/waqas-player-debug.apk --clobber
+            gh release edit "$TAG" \
+              --title "WAQAS VIDEO PLAYER v${VER_NAME} (Build ${VER_CODE})" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease=false \
+              --draft=false \
+              --latest
           else
             gh release create "$TAG" build/artifact/waqas-player-debug.apk \
-              --title "WAQAS VIDEO PLAYER Debug APK (Latest)" \
-              --notes "Verified direct-download APK (unzipped, ready to install on Android 7.0+)." \
+              --title "WAQAS VIDEO PLAYER v${VER_NAME} (Build ${VER_CODE})" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
+
+          # 2. Also update the legacy 'latest-debug' release so the previous download link ALWAYS serves the newest APK
+          if gh release view "latest-debug" >/dev/null 2>&1; then
+            gh release upload "latest-debug" build/artifact/waqas-player-debug.apk --clobber
+            gh release edit "latest-debug" \
+              --title "WAQAS VIDEO PLAYER Latest (v${VER_NAME} · Build ${VER_CODE})" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "latest-debug" build/artifact/waqas-player-debug.apk \
+              --title "WAQAS VIDEO PLAYER Latest (v${VER_NAME} · Build ${VER_CODE})" \
+              --notes-file "$NOTES_FILE" \
               --prerelease
           fi
+
+          echo "PUBLISHED OK: https://github.com/${REPO}/releases/latest/download/waqas-player-debug.apk"

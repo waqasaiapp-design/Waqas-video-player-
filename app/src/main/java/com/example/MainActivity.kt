@@ -17,7 +17,9 @@ import android.view.ViewGroup
 import android.content.ContextWrapper
 import android.content.res.AssetManager
 import android.content.res.Resources
-import androidx.activity.ComponentActivity
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -127,23 +129,37 @@ import com.example.downloader.DownloaderViewModel
 import com.example.share.ShareViewModel
 import com.example.ui.screens.CameraRecorderScreen
 import com.example.ui.screens.DownloaderScreen
+import com.example.security.LockCenterViewModel
+import com.example.ui.screens.lockcenter.AppSelfLockGate
+import com.example.ui.screens.lockcenter.LockCenterScreen
 import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.screens.share.ShareRootScreen
+import com.example.update.AppUpdateViewModel
 import com.example.ui.theme.WaqasPlayerTheme
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.Locale
 import kotlin.math.roundToInt
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private lateinit var viewModel: MainViewModel
     private lateinit var photoViewModel: PhotoGalleryViewModel
     private lateinit var shareViewModel: ShareViewModel
     private lateinit var downloaderViewModel: DownloaderViewModel
     private lateinit var cameraViewModel: CameraViewModel
+    private lateinit var lockCenterViewModel: LockCenterViewModel
+    private lateinit var appUpdateViewModel: AppUpdateViewModel
     private val inPipMode = mutableStateOf(false)
     private var pendingDeleteItem: MediaItemModel? = null
     private var pendingDeletePhotos: List<PhotoItem> = emptyList()
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                lockCenterViewModel.onScreenTurnedOff()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -183,6 +199,29 @@ class MainActivity : ComponentActivity() {
             }
         )[CameraViewModel::class.java]
 
+        lockCenterViewModel = ViewModelProvider(
+            this,
+            LockCenterViewModel.Factory(
+                application = app,
+                securityPreferences = app.container.securityPreferences,
+                vaultRepository = app.container.vaultRepository
+            )
+        )[LockCenterViewModel::class.java]
+
+        appUpdateViewModel = ViewModelProvider(
+            this,
+            AppUpdateViewModel.Factory(app)
+        )[AppUpdateViewModel::class.java]
+
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenOffReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+
         handleIncomingIntent(intent)
 
         setContent {
@@ -217,6 +256,8 @@ class MainActivity : ComponentActivity() {
                         shareViewModel = shareViewModel,
                         downloaderViewModel = downloaderViewModel,
                         cameraViewModel = cameraViewModel,
+                        lockCenterViewModel = lockCenterViewModel,
+                        appUpdateViewModel = appUpdateViewModel,
                         isInPipMode = inPipMode.value,
                         onEnterPip = { enterVideoPipMode() },
                         onPendingDeleteSet = { pendingDeleteItem = it },
@@ -229,6 +270,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::lockCenterViewModel.isInitialized) {
+            lockCenterViewModel.onAppResumed()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (::lockCenterViewModel.isInitialized && !isChangingConfigurations) {
+            lockCenterViewModel.onAppBackgrounded()
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOffReceiver) }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -287,10 +347,26 @@ class MainActivity : ComponentActivity() {
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 intent.data?.let { uri ->
+                    if (uri.scheme.equals("content", ignoreCase = true)) {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        }
+                    }
                     viewModel.playExternalUri(uri, intent.type)
                 }
             }
             Intent.ACTION_SEND -> {
+                if (intent.type?.startsWith("text/") == true) {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                    if (sharedText.isNotBlank()) {
+                        viewModel.setDestination(MainDestination.DOWNLOADER)
+                        downloaderViewModel.handleSharedText(sharedText)
+                    }
+                    return
+                }
                 val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
@@ -298,6 +374,14 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 streamUri?.let { uri ->
+                    if (uri.scheme.equals("content", ignoreCase = true)) {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        }
+                    }
                     viewModel.playExternalUri(uri, intent.type)
                 }
             }
@@ -319,12 +403,14 @@ class MainActivity : ComponentActivity() {
 @OptIn(UnstableApi::class)
 @Composable
 private fun WaqasPlayerRoot(
-    activity: ComponentActivity,
+    activity: FragmentActivity,
     viewModel: MainViewModel,
     photoViewModel: PhotoGalleryViewModel,
     shareViewModel: ShareViewModel,
     downloaderViewModel: DownloaderViewModel,
     cameraViewModel: CameraViewModel,
+    lockCenterViewModel: LockCenterViewModel,
+    appUpdateViewModel: AppUpdateViewModel,
     isInPipMode: Boolean,
     onEnterPip: () -> Unit,
     onPendingDeleteSet: (MediaItemModel) -> Unit,
@@ -346,13 +432,25 @@ private fun WaqasPlayerRoot(
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val audioTracks by viewModel.audioTracks.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
-    val hasPin by viewModel.hasPin.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val lockUiState by lockCenterViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val vaultOriginalDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) {
+        viewModel.refreshLibrary()
+        photoViewModel.refreshPhotos()
+    }
 
     val requiredPermissions = remember {
         buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                add(Manifest.permission.READ_MEDIA_VIDEO)
+                add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.READ_MEDIA_VIDEO)
                 add(Manifest.permission.READ_MEDIA_AUDIO)
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -363,12 +461,14 @@ private fun WaqasPlayerRoot(
     }
 
     val mediaPermissionCheck = {
-        val videoGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val fullVideo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
         } else {
             ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
-        videoGranted
+        val partialVisual = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        fullVideo || partialVisual
     }
 
     val audioPermissions = remember {
@@ -499,20 +599,25 @@ private fun WaqasPlayerRoot(
     val isScanningPhotos by photoViewModel.isScanning.collectAsStateWithLifecycle()
 
     val photoPermissions = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
     }
 
     val photoPermissionCheck = {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_IMAGES
+        val fullImages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
         } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
-        ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
+        val partialVisual = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        fullImages || partialVisual
     }
 
     val photoPermissionLauncher = rememberLauncherForActivityResult(
@@ -1065,27 +1170,50 @@ private fun WaqasPlayerRoot(
                             )
                         }
                         MainDestination.PRIVATE -> {
-                            PrivateFolderScreen(
-                                hasPin = hasPin,
-                                isUnlocked = uiState.isPrivateUnlocked,
-                                privateVideos = privateVideos,
-                                onSavePin = { viewModel.savePin(it) },
-                                onVerifyPin = { viewModel.verifyPin(it) },
-                                onLockFolder = { viewModel.lockPrivateFolder() },
+                            LockCenterScreen(
+                                activity = activity,
+                                lockViewModel = lockCenterViewModel,
+                                legacyPrivateVideos = privateVideos,
                                 onPlayVideo = { item, queue -> viewModel.playVideo(item, queue) },
-                                onToggleFavorite = { viewModel.toggleFavorite(it) },
-                                onShare = { shareItem(it) },
-                                onRename = { viewModel.openRenameDialog(it) },
-                                onDelete = { viewModel.openDeleteDialog(it) },
-                                onInfo = { viewModel.openInfoDialog(it) },
-                                onAddPlaylist = { viewModel.openAddToPlaylistDialog(it) },
-                                onAddQueue = { viewModel.playbackController.addToQueue(it) },
-                                onPlayAudio = { item, queue -> viewModel.playAsAudio(item, queue) },
-                                onRestore = { viewModel.restoreFromPrivate(it) },
-                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
+                                onToggleLegacyFavorite = { viewModel.toggleFavorite(it) },
+                                onShareLegacy = { shareItem(it) },
+                                onRenameLegacy = { viewModel.openRenameDialog(it) },
+                                onDeleteLegacy = { viewModel.openDeleteDialog(it) },
+                                onInfoLegacy = { viewModel.openInfoDialog(it) },
+                                onAddPlaylistLegacy = { viewModel.openAddToPlaylistDialog(it) },
+                                onAddQueueLegacy = { viewModel.playbackController.addToQueue(it) },
+                                onPlayAudioLegacy = { item, queue -> viewModel.playAsAudio(item, queue) },
+                                onRestoreLegacyVideo = { viewModel.restoreFromPrivate(it) },
+                                onRequestDeleteOriginalUris = { uris ->
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        runCatching {
+                                            val req = MediaStore.createDeleteRequest(activity.contentResolver, uris)
+                                            vaultOriginalDeleteLauncher.launch(
+                                                IntentSenderRequest.Builder(req.intentSender).build()
+                                            )
+                                        }.onFailure {
+                                            viewModel.showToast("Could not request original removal from gallery.")
+                                        }
+                                    } else {
+                                        var removed = 0
+                                        uris.forEach { uri ->
+                                            runCatching {
+                                                if (activity.contentResolver.delete(uri, null, null) > 0) removed++
+                                            }
+                                        }
+                                        viewModel.refreshLibrary()
+                                        photoViewModel.refreshPhotos()
+                                        viewModel.showToast("Removed $removed original file(s) from gallery.")
+                                    }
+                                },
+                                onBackToApp = { viewModel.setDestination(MainDestination.VIDEOS) }
                             )
                         }
                         MainDestination.SETTINGS -> {
+                            val updateState by appUpdateViewModel.uiState.collectAsStateWithLifecycle()
+                            LaunchedEffect(settings.updateRepo) {
+                                appUpdateViewModel.syncConfiguredRepo(settings.updateRepo)
+                            }
                             SettingsScreen(
                                 settings = settings,
                                 onEngineChange = { viewModel.setEngine(it) },
@@ -1108,6 +1236,20 @@ private fun WaqasPlayerRoot(
                                     }
                                 },
                                 onOpenPrivateFolder = { viewModel.setDestination(MainDestination.PRIVATE) },
+                                updateState = updateState,
+                                onCheckForUpdates = { appUpdateViewModel.checkForUpdates(settings.updateRepo) },
+                                onDownloadUpdate = { appUpdateViewModel.downloadUpdate() },
+                                onCancelUpdateDownload = { appUpdateViewModel.cancelDownload() },
+                                onInstallUpdate = { appUpdateViewModel.installVerifiedUpdate() },
+                                onSaveUpdateRepo = { repo ->
+                                    viewModel.setUpdateRepo(repo)
+                                    appUpdateViewModel.syncConfiguredRepo(repo)
+                                    viewModel.showToast(
+                                        if (repo.isBlank()) "Update repository cleared"
+                                        else "Update source saved: $repo"
+                                    )
+                                },
+                                onDismissUpdateDialog = { appUpdateViewModel.dismissDialog() },
                                 onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
                             )
                         }
@@ -1246,6 +1388,14 @@ private fun WaqasPlayerRoot(
                 viewModel.setShowCreatePlaylistDialog(true)
             },
             onDismiss = { viewModel.dismissDialogs() }
+        )
+    }
+
+    // Whole-app Lock Gate (when enabled in Lock Center -> Security Settings)
+    if (lockUiState.isAppSelfLocked && !isInPipMode) {
+        AppSelfLockGate(
+            activity = activity,
+            lockViewModel = lockCenterViewModel
         )
     }
 }

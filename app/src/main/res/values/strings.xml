@@ -8,7 +8,7 @@
     <string name="nav_videos">Videos</string>
     <string name="nav_folders">Folders</string>
     <string name="nav_music">Music</string>
-    <string name="nav_private">Private</string>
+    <string name="nav_private">Lock Center</string>
     <string name="nav_settings">Settings</string>
 
     <!-- Home Tabs / Sections -->
@@ -23,7 +23,7 @@
     <string name="section_folders">Folders</string>
     <string name="section_favorites">Favorites</string>
     <string name="section_playlists">Playlists</string>
-    <string name="section_private_folder">Private Folder</string>
+    <string name="section_private_folder">Lock Center</string>
     <string name="section_audio_library">Audio Library</string>
 
     <!-- Actions -->
@@ -82,7 +82,7 @@
     <string name="empty_search">No matching media found.</string>
 
     <!-- Private Folder -->
-    <string name="private_note">Note: Videos in the Private Folder are hidden from the app library behind a hashed PIN. Original files are NOT cryptographically encrypted on disk.</string>
+    <string name="private_note">Protected by Android Keystore AES-256-GCM encryption and PBKDF2-hashed PIN.</string>
     <string name="private_setup_title">Set Private Folder PIN</string>
     <string name="private_setup_subtitle">Choose a 4-digit PIN to protect your hidden videos.</string>
     <string name="private_confirm_subtitle">Re-enter your 4-digit PIN to confirm.</string>
@@ -246,6 +246,15 @@
     <string name="camera_recordings_title">My Recordings</string>
     <string name="camera_no_recordings">No recorded videos yet in WAQAS VIDEO RECORDINGS.</string>
     <string name="camera_bg_note">You must tap Record manually to start. If you press Home while recording, Android may allow recording to continue with a persistent CAMERA RECORDING ACTIVE notification and Stop Recording button. Screen-off recording depends on device manufacturer and Android OS policies and may stop automatically if the OS revokes camera access.</string>
+
+    <!-- In-App Updates -->
+    <string name="settings_updates_section">App Updates</string>
+    <string name="settings_check_updates">Check for Updates</string>
+    <string name="settings_update_source">Release Source (GitHub)</string>
+    <string name="update_available_title">New Update Available</string>
+    <string name="update_up_to_date_title">Already Up to Date</string>
+    <string name="update_download_btn">Download Update</string>
+    <string name="update_install_btn">Install Update</string>
 </resources>
 
 

@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.VideoSettings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,7 +65,9 @@ import com.example.data.AppSettings
 import com.example.data.AppThemeMode
 import com.example.data.DecoderMode
 import com.example.data.PlaybackEngine
+import com.example.BuildConfig
 import com.example.data.SubtitleStyleConfig
+import com.example.update.AppUpdateUiState
 
 @Composable
 fun SettingsScreen(
@@ -81,6 +85,13 @@ fun SettingsScreen(
     onClearHistory: () -> Unit,
     onOpenPermissions: () -> Unit,
     onOpenPrivateFolder: () -> Unit = {},
+    updateState: AppUpdateUiState = AppUpdateUiState(),
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
+    onSaveUpdateRepo: (String) -> Unit = {},
+    onDismissUpdateDialog: () -> Unit = {},
     onBack: () -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
@@ -91,6 +102,7 @@ fun SettingsScreen(
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showRepoDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -253,6 +265,35 @@ fun SettingsScreen(
             }
         }
 
+        // App Updates section
+        item {
+            SettingsCard(title = stringResource(R.string.settings_updates_section)) {
+                val repoLabel = updateState.activeRepo.ifBlank { "Tap to configure GitHub owner/repo" }
+                val checkSub = when {
+                    updateState.isChecking -> "Checking GitHub Releases…"
+                    updateState.isDownloading -> "Downloading update… ${updateState.downloadPercent}%"
+                    !updateState.statusMessage.isNullOrBlank() -> updateState.statusMessage
+                    updateState.lastCheckedLabel.isNotBlank() -> "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) · ${updateState.lastCheckedLabel}"
+                    else -> "Installed: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
+                }
+                SettingClickRow(
+                    icon = Icons.Rounded.SystemUpdate,
+                    title = stringResource(R.string.settings_check_updates),
+                    subtitle = checkSub,
+                    onClick = onCheckForUpdates,
+                    testTag = "check_updates_btn"
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp))
+                SettingClickRow(
+                    icon = Icons.Rounded.Update,
+                    title = stringResource(R.string.settings_update_source),
+                    subtitle = repoLabel,
+                    onClick = { showRepoDialog = true },
+                    testTag = "update_source_btn"
+                )
+            }
+        }
+
         // About card
         item {
             SettingsCard(title = stringResource(R.string.settings_about)) {
@@ -271,6 +312,11 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
+                        text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) · ${BuildConfig.APPLICATION_ID}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
                         text = stringResource(R.string.brand_tagline),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -278,7 +324,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "Dual Engine: AndroidX Media3 ExoPlayer 1.6.1 + LibVLC 3.6.5\n" +
-                            "100% offline local playback. Private media is never uploaded.",
+                            "MX-style Volume Booster (100%–200%) · Frame-Only Screenshot · Advanced Lock Center",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -395,6 +441,31 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(onClick = { showClearConfirm = false }) { Text(stringResource(R.string.action_cancel)) }
             }
+        )
+    }
+
+    if (updateState.showUpdateDialog) {
+        AppUpdateStatusDialog(
+            state = updateState,
+            onDownload = onDownloadUpdate,
+            onCancelDownload = onCancelUpdateDownload,
+            onInstall = onInstallUpdate,
+            onConfigureRepo = {
+                onDismissUpdateDialog()
+                showRepoDialog = true
+            },
+            onDismiss = onDismissUpdateDialog
+        )
+    }
+
+    if (showRepoDialog) {
+        ConfigureUpdateRepoDialog(
+            currentRepo = updateState.activeRepo,
+            onSave = {
+                onSaveUpdateRepo(it)
+                showRepoDialog = false
+            },
+            onDismiss = { showRepoDialog = false }
         )
     }
 }

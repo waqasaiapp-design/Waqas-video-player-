@@ -44,11 +44,32 @@ class DownloaderViewModel(
     val storageStatus: StateFlow<StorageStatus> = engine.storageStatus
 
     init {
+        engine.onDownloadCompleted = { completed ->
+            val folder = if (completed.saveLocation == DownloadSaveLocation.MOVIES.name) {
+                "Movies/WAQAS VIDEO DOWNLOADS"
+            } else {
+                "Downloads/WAQAS VIDEO DOWNLOADS"
+            }
+            showToast("Saved to $folder: ${completed.fileName}")
+        }
         viewModelScope.launch {
             downloads.collect { list ->
                 engine.syncQueue(list)
             }
         }
+    }
+
+    fun handleSharedText(rawSharedText: String) {
+        val extracted = LinkInspector.extractNormalizedUrl(rawSharedText)
+        if (extracted.isBlank()) return
+        _uiState.update {
+            it.copy(
+                selectedTab = DownloaderTab.HOME,
+                urlInput = extracted,
+                inspectionResult = null
+            )
+        }
+        analyzeUrl()
     }
 
     fun selectTab(tab: DownloaderTab) {
@@ -74,7 +95,17 @@ class DownloaderViewModel(
     }
 
     fun selectFormat(id: String) {
-        _uiState.update { it.copy(selectedFormatId = id) }
+        _uiState.update { state ->
+            val downloadable = state.inspectionResult as? LinkInspectionResult.Downloadable
+            val picked = downloadable?.options?.firstOrNull { it.id == id }
+            val updatedName = if (picked != null && state.customFileName.isNotBlank()) {
+                val base = state.customFileName.substringBeforeLast('.')
+                "$base.${picked.formatLabel.lowercase()}"
+            } else {
+                state.customFileName
+            }
+            state.copy(selectedFormatId = id, customFileName = updatedName)
+        }
     }
 
     fun analyzeUrl() {
@@ -111,6 +142,7 @@ class DownloaderViewModel(
             ?: return
         val fileName = state.customFileName.ifBlank { result.suggestedFileName }
         engine.maxConcurrent = state.settings.maxConcurrentDownloads
+        engine.autoScanToLibrary = state.settings.autoScanToLibrary
         engine.enqueue(
             option = option,
             platform = result.platform,
@@ -124,7 +156,7 @@ class DownloaderViewModel(
                     urlInput = "",
                     customFileName = "",
                     selectedTab = DownloaderTab.ACTIVE,
-                    toastMessage = "Added to download queue"
+                    toastMessage = "Queued for download: $fileName"
                 )
             }
         }.onFailure { err ->
@@ -138,6 +170,7 @@ class DownloaderViewModel(
 
     fun pauseDownload(id: String) = engine.pause(id)
     fun resumeDownload(id: String) = engine.resume(id)
+    fun retryDownload(id: String) = engine.retry(id)
     fun cancelDownload(id: String) = engine.cancel(id)
 
     fun requestDelete(entity: DownloadEntity) {
@@ -164,6 +197,7 @@ class DownloaderViewModel(
 
     fun updateSettings(settings: DownloadSettings) {
         engine.maxConcurrent = settings.maxConcurrentDownloads
+        engine.autoScanToLibrary = settings.autoScanToLibrary
         _uiState.update {
             it.copy(
                 settings = settings,

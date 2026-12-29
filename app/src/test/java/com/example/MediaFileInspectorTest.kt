@@ -109,4 +109,37 @@ class MediaFileInspectorTest {
 
         assertFalse(MediaFileInspector.containsPlayitMarker(ByteArray(0), 0))
     }
+
+    @Test
+    fun formatsAvcAndHevcCodecProfiles() {
+        assertEquals(
+            "Baseline",
+            MediaFileInspector.formatProfileLabel("video/avc", android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+        )
+        assertEquals(
+            "Main",
+            MediaFileInspector.formatProfileLabel("video/avc", android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileMain)
+        )
+        assertEquals(
+            "High",
+            MediaFileInspector.formatProfileLabel("video/avc", android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+        )
+        assertEquals(
+            "High 10-bit",
+            MediaFileInspector.formatProfileLabel("video/avc", android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10)
+        )
+        assertEquals(
+            "Main 8-bit",
+            MediaFileInspector.formatProfileLabel("video/hevc", android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+        )
+        assertEquals(
+            "Main 10-bit",
+            MediaFileInspector.formatProfileLabel("video/hevc", android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+        )
+        assertEquals(
+            "HDR10",
+            MediaFileInspector.formatProfileLabel("video/hevc", android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)
+        )
+        assertEquals("", MediaFileInspector.formatProfileLabel("video/avc", -1))
+    }
 }

@@ -1,13 +1,20 @@
 package com.example.player
 
 import android.content.Context
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import com.example.data.PlaybackEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
 import java.util.Locale
 
 data class InspectedVideoTrack(
@@ -16,13 +23,38 @@ data class InspectedVideoTrack(
     val width: Int,
     val height: Int,
     val frameRate: Float,
-    val durationMs: Long
+    val durationMs: Long,
+    val profile: Int = -1,
+    val profileLabel: String = "",
+    val bitrate: Int = 0,
+    val decoderSupported: Boolean = true
 ) {
     val label: String
         get() {
             val codec = mimeType.substringAfter('/').uppercase(Locale.US)
+            val prof = if (profileLabel.isNotBlank()) " ($profileLabel)" else ""
             val res = if (width > 0 && height > 0) "${width}×${height}" else ""
-            return listOf(codec, res).filter { it.isNotBlank() }.joinToString(" · ")
+            val fps = if (frameRate > 0f) "${String.format(Locale.US, "%.1f", frameRate)}fps" else ""
+            val support = if (!decoderSupported) "[No HW/OS Codec]" else ""
+            return listOf("$codec$prof", res, fps, support).filter { it.isNotBlank() }.joinToString(" · ")
+        }
+}
+
+data class InspectedAudioTrack(
+    val index: Int,
+    val mimeType: String,
+    val channelCount: Int,
+    val sampleRate: Int,
+    val bitrate: Int = 0,
+    val decoderSupported: Boolean = true
+) {
+    val label: String
+        get() {
+            val codec = mimeType.substringAfter('/').uppercase(Locale.US)
+            val ch = if (channelCount > 0) "${channelCount}ch" else ""
+            val hz = if (sampleRate > 0) "${sampleRate / 1000}kHz" else ""
+            val support = if (!decoderSupported) "[LibVLC Required]" else ""
+            return listOf(codec, ch, hz, support).filter { it.isNotBlank() }.joinToString(" ")
         }
 }
 
@@ -31,21 +63,22 @@ data class MediaInspectionReport(
     val errorReason: String? = null,
     val detectedContainer: String = "Unknown",
     val videoTracks: List<InspectedVideoTrack> = emptyList(),
+    val audioTracks: List<InspectedAudioTrack> = emptyList(),
     val audioCodecSummary: String = "",
     val hasPlayitSignature: Boolean = false,
     val hasMultipleVideoTracks: Boolean = false,
+    val uriScheme: String = "",
+    val fileSizeBytes: Long = 0L,
+    val accessError: String? = null,
+    val resolvedReadablePath: String? = null,
+    val diagnosticSummary: String = "",
     val recommendedEngine: PlaybackEngine = PlaybackEngine.MEDIA3
 )
 
 /**
- * Inspects actual file bytes (magic headers, NOT just file extension) and MediaExtractor tracks
- * to catch:
- * - Empty / corrupt files
- * - HTML / XML / JSON error pages saved with a .mp4 extension
- * - Static image files masquerading as video
- * - Multi-video-track containers (e.g. Track 0 low-res promo slide, Track 1 real video)
- * - Proprietary wrapper signatures (e.g. PLAYit promo-slide MP4s)
- * - Non-Media3-friendly containers/codecs that should start directly on LibVLC
+ * Inspects actual file bytes (magic headers, NOT just file extension), MediaExtractor tracks
+ * (video/audio codecs, profile, resolution, fps, bitrate), and device MediaCodecList decoder
+ * availability to route each file to the strongest playback engine and produce accurate diagnostics.
  */
 object MediaFileInspector {
 
@@ -62,12 +95,24 @@ object MediaFileInspector {
         "video/rmvb",
         "video/x-pn-realvideo"
     )
+    private val media3WeakAudioMimes = setOf(
+        "audio/ac3",
+        "audio/eac3",
+        "audio/eac3-joc",
+        "audio/vnd.dts",
+        "audio/vnd.dts.hd",
+        "audio/true-hd",
+        "audio/x-ms-wma",
+        "audio/mpeg-L2",
+        "audio/mp2",
+        "audio/x-ape",
+        "audio/alac"
+    )
 
     fun detectContainerFromBytes(header: ByteArray, length: Int): String {
         if (length <= 0) return "Empty"
         val len = length.coerceAtMost(header.size)
 
-        // Trim leading ASCII whitespace for text checks
         var firstNonWs = 0
         while (firstNonWs < len && header[firstNonWs].toInt().toChar().isWhitespace()) {
             firstNonWs++
@@ -146,6 +191,61 @@ object MediaFileInspector {
             text.contains("by playit") || text.contains("playit_encrypted")
     }
 
+    fun formatProfileLabel(mimeType: String, profile: Int): String {
+        if (profile < 0) return ""
+        return when (mimeType.lowercase(Locale.US)) {
+            "video/avc" -> when (profile) {
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline -> "Baseline"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileMain -> "Main"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh -> "High"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10 -> "High 10-bit"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh422 -> "High 4:2:2"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh444 -> "High 4:4:4"
+                else -> "Profile $profile"
+            }
+            "video/hevc" -> when (profile) {
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain -> "Main 8-bit"
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 -> "Main 10-bit"
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 -> "HDR10"
+                else -> "Profile $profile"
+            }
+            else -> "P$profile"
+        }
+    }
+
+    private fun isDecoderAvailableForMime(mimeType: String): Boolean {
+        if (mimeType.isBlank()) return true
+        return runCatching {
+            val list = MediaCodecList(MediaCodecList.ALL_CODECS)
+            list.codecInfos.any { info ->
+                !info.isEncoder && info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+            }
+        }.getOrDefault(true)
+    }
+
+    private fun resolveReadableFilePath(context: Context, uri: Uri): String? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val p = uri.path ?: return null
+            return p.takeIf { runCatching { File(it).canRead() }.getOrDefault(false) }
+        }
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            @Suppress("DEPRECATION")
+            val col = MediaStore.MediaColumns.DATA
+            return runCatching {
+                context.contentResolver.query(uri, arrayOf(col), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(col)
+                        if (idx >= 0) {
+                            val path = c.getString(idx)
+                            if (!path.isNullOrBlank() && File(path).canRead()) path else null
+                        } else null
+                    } else null
+                }
+            }.getOrNull()
+        }
+        return null
+    }
+
     private fun matchesAscii(buf: ByteArray, offset: Int, token: String): Boolean {
         if (offset + token.length > buf.size) return false
         for (i in token.indices) {
@@ -156,17 +256,27 @@ object MediaFileInspector {
 
     suspend fun inspect(context: Context, uri: Uri, isVideoExpected: Boolean): MediaInspectionReport =
         withContext(Dispatchers.IO) {
-            // Only inspect local/content/file URIs directly
             val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
             if (scheme != "content" && scheme != "file" && scheme.isNotEmpty()) {
-                return@withContext MediaInspectionReport(isPlayableContainer = true, detectedContainer = "Stream")
+                return@withContext MediaInspectionReport(
+                    isPlayableContainer = true,
+                    detectedContainer = "Stream",
+                    uriScheme = scheme,
+                    diagnosticSummary = "Network stream ($scheme://)"
+                )
             }
 
+            val readablePath = resolveReadableFilePath(context, uri)
             val header = ByteArray(8192)
             var bytesRead = 0
-            val opened = runCatching {
-                val stream: InputStream? = if (scheme == "file") {
-                    uri.path?.let { java.io.File(it).inputStream() }
+            var accessError: String? = null
+            var fileSizeBytes = 0L
+
+            val opened = try {
+                val stream: InputStream? = if (scheme == "file" && uri.path != null) {
+                    val f = File(uri.path!!)
+                    fileSizeBytes = f.length()
+                    f.inputStream()
                 } else {
                     context.contentResolver.openInputStream(uri)
                 }
@@ -179,14 +289,34 @@ object MediaFileInspector {
                     }
                     bytesRead = total
                 }
-            }.isSuccess
+                true
+            } catch (sec: SecurityException) {
+                accessError = "Permission denied reading URI (${sec.localizedMessage ?: "no read grant"}). Re-select the file from the file picker."
+                false
+            } catch (err: Throwable) {
+                accessError = err.localizedMessage
+                false
+            }
 
             if (!opened && bytesRead == 0) {
-                // Might still be readable via MediaExtractor/VLC; allow fallback to engine
+                if (accessError != null && accessError.startsWith("Permission denied")) {
+                    return@withContext MediaInspectionReport(
+                        isPlayableContainer = false,
+                        detectedContainer = "Permission Denied",
+                        errorReason = accessError,
+                        uriScheme = scheme,
+                        accessError = accessError,
+                        diagnosticSummary = "URI access error ($scheme://): $accessError"
+                    )
+                }
                 return@withContext MediaInspectionReport(
                     isPlayableContainer = true,
                     detectedContainer = "Unknown",
-                    recommendedEngine = PlaybackEngine.MEDIA3
+                    uriScheme = scheme,
+                    accessError = accessError,
+                    resolvedReadablePath = readablePath,
+                    diagnosticSummary = "Header unreadable ($scheme://); falling back to LibVLC. Cause: ${accessError ?: "unknown"}",
+                    recommendedEngine = PlaybackEngine.LIBVLC
                 )
             }
 
@@ -194,68 +324,74 @@ object MediaFileInspector {
                 return@withContext MediaInspectionReport(
                     isPlayableContainer = false,
                     detectedContainer = "Empty",
-                    errorReason = "This file is empty (0 bytes) or the download did not complete."
+                    uriScheme = scheme,
+                    errorReason = "This file is empty (0 bytes) or the download did not complete.",
+                    diagnosticSummary = "Container: Empty (0 bytes)"
                 )
             }
 
             val container = detectContainerFromBytes(header, bytesRead)
             var playitMarker = containsPlayitMarker(header, bytesRead)
 
-            // Many MP4 files store moov/udta/meta boxes at the end of the file after mdat.
-            // Check the final 16 KB in O(1) via FileChannel without loading the whole file.
-            if (!playitMarker && container in setOf("MP4", "MOV", "M4V", "3GP", "MKV", "WebM")) {
-                playitMarker = runCatching {
+            // Also inspect tail 16 KB for MP4/MOV/MKV metadata (PLAYit wrappers often place udta/meta at EOF)
+            if (container in setOf("MP4", "MOV", "M4V", "3GP", "MKV", "WebM")) {
+                runCatching {
                     val pfd = if (scheme == "file" && uri.path != null) {
-                        android.os.ParcelFileDescriptor.open(
-                            java.io.File(uri.path!!),
-                            android.os.ParcelFileDescriptor.MODE_READ_ONLY
-                        )
+                        ParcelFileDescriptor.open(File(uri.path!!), ParcelFileDescriptor.MODE_READ_ONLY)
                     } else {
                         context.contentResolver.openFileDescriptor(uri, "r")
                     }
                     pfd?.use { descriptor ->
-                        java.io.FileInputStream(descriptor.fileDescriptor).use { fis ->
+                        FileInputStream(descriptor.fileDescriptor).use { fis ->
                             val channel = fis.channel
-                            val fileSize = channel.size()
-                            if (fileSize > header.size) {
-                                val tailSize = fileSize.coerceAtMost(16_384L).toInt()
-                                val tailStart = (fileSize - tailSize).coerceAtLeast(0L)
+                            val sz = channel.size()
+                            if (sz > 0L) fileSizeBytes = sz
+                            if (!playitMarker && sz > header.size) {
+                                val tailSize = sz.coerceAtMost(16_384L).toInt()
+                                val tailStart = (sz - tailSize).coerceAtLeast(0L)
                                 channel.position(tailStart)
-                                val buf = java.nio.ByteBuffer.allocate(tailSize)
+                                val buf = ByteBuffer.allocate(tailSize)
                                 val read = channel.read(buf)
-                                if (read > 0) containsPlayitMarker(buf.array(), read) else false
-                            } else {
-                                false
+                                if (read > 0) {
+                                    playitMarker = containsPlayitMarker(buf.array(), read)
+                                }
                             }
                         }
-                    } ?: false
-                }.getOrDefault(false)
+                    }
+                }
             }
 
             when (container) {
                 "HTML", "XML", "JSON" -> return@withContext MediaInspectionReport(
                     isPlayableContainer = false,
                     detectedContainer = container,
-                    errorReason = "This file is actually a $container webpage/error response instead of a real video file (likely an incomplete or blocked download)."
+                    uriScheme = scheme,
+                    fileSizeBytes = fileSizeBytes,
+                    errorReason = "This file is actually a $container webpage/error response instead of a real video file (likely an incomplete or blocked download).",
+                    diagnosticSummary = "Invalid container: $container (${fileSizeBytes} bytes)"
                 )
                 "JPEG", "PNG", "GIF", "WEBP" -> if (isVideoExpected) {
                     return@withContext MediaInspectionReport(
                         isPlayableContainer = false,
                         detectedContainer = container,
-                        errorReason = "This file is a static $container image, not a playable video."
+                        uriScheme = scheme,
+                        fileSizeBytes = fileSizeBytes,
+                        errorReason = "This file is a static $container image, not a playable video.",
+                        diagnosticSummary = "Invalid container: static $container image"
                     )
                 }
             }
 
-            // Inspect tracks with MediaExtractor to find codecs & multiple video tracks
+            // Inspect codecs, profiles, resolutions, FPS, bitrate, and device decoder support
             val videoTracks = mutableListOf<InspectedVideoTrack>()
-            val audioCodecs = mutableListOf<String>()
+            val audioTracks = mutableListOf<InspectedAudioTrack>()
             var extractorFailed = false
+            var extractorError: String? = null
 
             val extractor = MediaExtractor()
             try {
-                if (scheme == "file" && uri.path != null) {
-                    extractor.setDataSource(uri.path!!)
+                if (readablePath != null) {
+                    extractor.setDataSource(readablePath)
                 } else {
                     extractor.setDataSource(context, uri, null)
                 }
@@ -272,32 +408,103 @@ object MediaFileInspector {
                         val durMs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
                             fmt.getLong(MediaFormat.KEY_DURATION) / 1000L
                         } else 0L
-                        videoTracks.add(InspectedVideoTrack(i, mime, w, h, fps, durMs))
+                        val profile = if (fmt.containsKey(MediaFormat.KEY_PROFILE)) {
+                            runCatching { fmt.getInteger(MediaFormat.KEY_PROFILE) }.getOrDefault(-1)
+                        } else -1
+                        val bitrate = if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                            runCatching { fmt.getInteger(MediaFormat.KEY_BIT_RATE) }.getOrDefault(0)
+                        } else 0
+                        val supported = isDecoderAvailableForMime(mime) &&
+                            mime.lowercase(Locale.US) !in media3WeakVideoMimes
+                        videoTracks.add(
+                            InspectedVideoTrack(
+                                index = i,
+                                mimeType = mime,
+                                width = w,
+                                height = h,
+                                frameRate = fps,
+                                durationMs = durMs,
+                                profile = profile,
+                                profileLabel = formatProfileLabel(mime, profile),
+                                bitrate = bitrate,
+                                decoderSupported = supported
+                            )
+                        )
                     } else if (mime.startsWith("audio/")) {
-                        audioCodecs.add(mime.substringAfter('/').uppercase(Locale.US))
+                        val ch = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
+                        val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+                        val br = if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                            runCatching { fmt.getInteger(MediaFormat.KEY_BIT_RATE) }.getOrDefault(0)
+                        } else 0
+                        val supported = isDecoderAvailableForMime(mime) &&
+                            mime.lowercase(Locale.US) !in media3WeakAudioMimes
+                        audioTracks.add(
+                            InspectedAudioTrack(
+                                index = i,
+                                mimeType = mime,
+                                channelCount = ch,
+                                sampleRate = sr,
+                                bitrate = br,
+                                decoderSupported = supported
+                            )
+                        )
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
                 extractorFailed = true
+                extractorError = err.localizedMessage ?: err.javaClass.simpleName
             } finally {
                 runCatching { extractor.release() }
             }
 
             val hasMultiVideo = videoTracks.size > 1
-            val hasWeakVideoCodec = videoTracks.any { it.mimeType.lowercase(Locale.US) in media3WeakVideoMimes }
+            val hasUnsupportedVideoCodec = videoTracks.any { !it.decoderSupported }
+            val hasUnsupportedAudioCodec = audioTracks.any { !it.decoderSupported }
+            val hasHigh10Bit = videoTracks.any {
+                it.profileLabel.contains("10-bit", ignoreCase = true) ||
+                    it.profileLabel.contains("4:2:2", ignoreCase = true) ||
+                    it.profileLabel.contains("4:4:4", ignoreCase = true)
+            }
+
             val preferLibVlc = container in libVlcPreferredContainers ||
                 extractorFailed ||
-                hasWeakVideoCodec ||
+                hasUnsupportedVideoCodec ||
+                hasUnsupportedAudioCodec ||
+                hasHigh10Bit ||
                 playitMarker ||
                 hasMultiVideo
+
+            val summary = buildString {
+                append("Container: $container")
+                if (fileSizeBytes > 0L) append(" (${fileSizeBytes / 1024} KB)")
+                append(" · URI: ${scheme.ifBlank { "raw" }}")
+                if (videoTracks.isNotEmpty()) {
+                    append("\nVideo (${videoTracks.size}): ${videoTracks.joinToString(" | ") { it.label }}")
+                } else if (extractorFailed) {
+                    append("\nMediaExtractor error: ${extractorError ?: "failed"}")
+                }
+                if (audioTracks.isNotEmpty()) {
+                    append("\nAudio (${audioTracks.size}): ${audioTracks.joinToString(" | ") { it.label }}")
+                }
+                if (playitMarker) {
+                    append("\nMarker: PLAYit metadata/wrapper detected inside file bytes")
+                }
+            }
 
             MediaInspectionReport(
                 isPlayableContainer = true,
                 detectedContainer = container,
                 videoTracks = videoTracks,
-                audioCodecSummary = audioCodecs.distinct().joinToString(", "),
+                audioTracks = audioTracks,
+                audioCodecSummary = audioTracks.map { it.mimeType.substringAfter('/').uppercase(Locale.US) }
+                    .distinct().joinToString(", "),
                 hasPlayitSignature = playitMarker,
                 hasMultipleVideoTracks = hasMultiVideo,
+                uriScheme = scheme,
+                fileSizeBytes = fileSizeBytes,
+                accessError = accessError,
+                resolvedReadablePath = readablePath,
+                diagnosticSummary = summary,
                 recommendedEngine = if (preferLibVlc) PlaybackEngine.LIBVLC else PlaybackEngine.MEDIA3
             )
         }

@@ -228,6 +228,7 @@ fun DownloaderScreen(
                         urlInput = uiState.urlInput,
                         isInspecting = uiState.isInspecting,
                         inspectionResult = uiState.inspectionResult,
+                        selectedFormatId = uiState.selectedFormatId,
                         customFileName = uiState.customFileName,
                         selectedSaveLocation = uiState.selectedSaveLocation,
                         activeCount = activeItems.size,
@@ -236,6 +237,7 @@ fun DownloaderScreen(
                         onUrlChange = { viewModel.updateUrlInput(it) },
                         onAnalyze = { viewModel.analyzeUrl() },
                         onDismissResult = { viewModel.dismissInspection() },
+                        onSelectFormat = { viewModel.selectFormat(it) },
                         onFileNameChange = { viewModel.updateCustomFileName(it) },
                         onSaveLocationChange = { viewModel.selectSaveLocation(it) },
                         onStartDownload = { viewModel.startSelectedDownload() },
@@ -247,6 +249,7 @@ fun DownloaderScreen(
                         items = activeItems,
                         onPause = { viewModel.pauseDownload(it) },
                         onResume = { viewModel.resumeDownload(it) },
+                        onRetry = { viewModel.retryDownload(it) },
                         onCancel = { viewModel.cancelDownload(it) },
                         onDelete = { viewModel.requestDelete(it) }
                     )
@@ -263,6 +266,7 @@ fun DownloaderScreen(
                     HistoryDownloadsBody(
                         items = downloads,
                         onOpenInPlayer = onOpenInPlayer,
+                        onRetry = { viewModel.retryDownload(it) },
                         onClearFinished = { viewModel.clearFinishedHistory() },
                         onDelete = { viewModel.requestDelete(it) }
                     )
@@ -330,6 +334,7 @@ private fun DownloaderHomeBody(
     urlInput: String,
     isInspecting: Boolean,
     inspectionResult: LinkInspectionResult?,
+    selectedFormatId: String?,
     customFileName: String,
     selectedSaveLocation: DownloadSaveLocation,
     activeCount: Int,
@@ -338,6 +343,7 @@ private fun DownloaderHomeBody(
     onUrlChange: (String) -> Unit,
     onAnalyze: () -> Unit,
     onDismissResult: () -> Unit,
+    onSelectFormat: (String) -> Unit,
     onFileNameChange: (String) -> Unit,
     onSaveLocationChange: (DownloadSaveLocation) -> Unit,
     onStartDownload: () -> Unit,
@@ -389,11 +395,16 @@ private fun DownloaderHomeBody(
                                 }
                             }
                         },
-                        placeholder = { Text("https://example.com/video.mp4") },
+                        placeholder = { Text("Paste Facebook, TikTok, or direct .mp4 URL") },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("dl_url_input")
+                    )
+                    Text(
+                        text = "Tip: You can also tap Share → Waqas Player directly from Facebook, TikTok, or your browser.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
                         onClick = {
@@ -429,7 +440,7 @@ private fun DownloaderHomeBody(
             item {
                 when (result) {
                     is LinkInspectionResult.Downloadable -> {
-                        val opt = result.options.first()
+                        val opt = result.options.firstOrNull { it.id == selectedFormatId } ?: result.options.first()
                         Card(
                             shape = RoundedCornerShape(18.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)),
@@ -442,13 +453,69 @@ private fun DownloaderHomeBody(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color(0xFF4ADE80))
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Authorized Direct File Ready",
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Authorized Download Ready",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                        )
+                                        Text(
+                                            text = "${result.platform.label} · ${result.contentKind.label}" +
+                                                (result.httpStatus?.let { " · HTTP $it" } ?: ""),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                        )
+                                    }
                                     IconButton(onClick = onDismissResult) {
                                         Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
+                                    }
+                                }
+                                if (!result.title.isNullOrBlank() || !result.thumbnailUrl.isNullOrBlank()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color.Black.copy(alpha = 0.16f))
+                                            .padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (!result.thumbnailUrl.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = result.thumbnailUrl,
+                                                contentDescription = result.title ?: result.platform.label,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(width = 88.dp, height = 54.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(Color.Black)
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                        }
+                                        if (!result.title.isNullOrBlank()) {
+                                            Text(
+                                                text = result.title,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (result.options.size > 1) {
+                                    Text("Select format:", style = MaterialTheme.typography.labelSmall)
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(result.options) { candidate ->
+                                            FilterChip(
+                                                selected = candidate.id == opt.id,
+                                                onClick = { onSelectFormat(candidate.id) },
+                                                label = {
+                                                    Text(
+                                                        "${candidate.formatLabel}" +
+                                                            if (candidate.sizeBytes > 0L) " · ${formatTransferSize(candidate.sizeBytes)}" else ""
+                                                    )
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                                 OutlinedTextField(
@@ -461,7 +528,7 @@ private fun DownloaderHomeBody(
                                 Text(
                                     text = "${opt.formatLabel} · ${opt.resolutionLabel}" +
                                         (if (opt.sizeBytes > 0L) " · ${formatTransferSize(opt.sizeBytes)}" else " · Size unknown") +
-                                        if (opt.supportsRangeResume) " · Pause/Resume supported" else " · Single-stream",
+                                        if (opt.supportsRangeResume) " · Pause/Resume OK" else " · Single-stream",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
@@ -470,7 +537,12 @@ private fun DownloaderHomeBody(
                                         FilterChip(
                                             selected = selectedSaveLocation == loc,
                                             onClick = { onSaveLocationChange(loc) },
-                                            label = { Text(if (loc == DownloadSaveLocation.MOVIES) "Movies" else "Downloads") }
+                                            label = {
+                                                Text(
+                                                    if (loc == DownloadSaveLocation.MOVIES) "Movies/WAQAS VIDEO DOWNLOADS"
+                                                    else "Downloads"
+                                                )
+                                            }
                                         )
                                     }
                                 }
@@ -483,7 +555,7 @@ private fun DownloaderHomeBody(
                                 ) {
                                     Icon(Icons.Rounded.Download, contentDescription = null)
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Start Download")
+                                    Text("Start Real Download")
                                 }
                             }
                         }
@@ -512,21 +584,29 @@ private fun DownloaderHomeBody(
                                         tint = if (result.isVerifiedAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (result.isVerifiedAvailable) {
-                                            "${result.platform.label} Video Verified (Official Only)"
-                                        } else {
-                                            "${result.platform.label} Link Checked"
-                                        },
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = when {
+                                                result.loginRequired -> "${result.contentKind.label} Requires Login"
+                                                result.isVerifiedAvailable -> "${result.contentKind.label} Verified (Official Save Only)"
+                                                else -> "${result.contentKind.label} Restricted"
+                                            },
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                        )
+                                        if (result.diagnostics.isNotBlank()) {
+                                            Text(
+                                                text = result.diagnostics,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
                                     IconButton(onClick = onDismissResult) {
                                         Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
                                     }
                                 }
 
-                                // Real verified public oEmbed metadata (title, creator, thumbnail)
+                                // Real verified public metadata (title, creator, thumbnail)
                                 if (!result.title.isNullOrBlank() || !result.thumbnailUrl.isNullOrBlank()) {
                                     Row(
                                         modifier = Modifier
@@ -572,7 +652,7 @@ private fun DownloaderHomeBody(
 
                                 if (result.resolvedUrl.isNotBlank() && result.resolvedUrl != result.originalUrl) {
                                     Text(
-                                        text = "Resolved: ${result.resolvedUrl}",
+                                        text = "Resolved URL: ${result.resolvedUrl}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,
@@ -585,24 +665,34 @@ private fun DownloaderHomeBody(
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
-                                    text = "Direct authorized links (MP4, WebM, MOV, MKV, MP3, M4A, WAV) save to Movies/WAQAS VIDEO DOWNLOADS.",
+                                    text = "Not marked as downloaded: no authorized direct MP4 file was returned. Direct authorized links save to Movies/WAQAS VIDEO DOWNLOADS.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Button(
-                                    onClick = {
-                                        runCatching {
-                                            val target = result.resolvedUrl.ifBlank {
-                                                result.originalUrl.ifBlank { result.platform.officialUrl }
-                                            }
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
-                                        }
-                                    },
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Open Official ${result.platform.label}")
+                                    Button(
+                                        onClick = {
+                                            runCatching {
+                                                val target = result.resolvedUrl.ifBlank {
+                                                    result.originalUrl.ifBlank { result.platform.officialUrl }
+                                                }
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Open ${result.platform.label}", maxLines = 1)
+                                    }
+                                    OutlinedButton(onClick = onAnalyze) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Retry")
+                                    }
                                 }
                             }
                         }
@@ -743,9 +833,17 @@ private fun PlatformPolicyCard(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = if (platform == DownloaderPlatform.DIRECT) "Direct OK" else "Policy Restricted",
+                    text = when (platform) {
+                        DownloaderPlatform.DIRECT -> "Direct OK"
+                        DownloaderPlatform.FACEBOOK, DownloaderPlatform.TIKTOK -> "Resolve + Authorized"
+                        else -> "Policy Restricted"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (platform == DownloaderPlatform.DIRECT) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = when (platform) {
+                        DownloaderPlatform.DIRECT -> Color(0xFF4ADE80)
+                        DownloaderPlatform.FACEBOOK, DownloaderPlatform.TIKTOK -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                 )
             }
             Text(
@@ -772,13 +870,14 @@ private fun ActiveDownloadsBody(
     items: List<DownloadEntity>,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
+    onRetry: (String) -> Unit,
     onCancel: (String) -> Unit,
     onDelete: (DownloadEntity) -> Unit
 ) {
     if (items.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
             Text(
-                text = "No active downloads in queue. Paste an authorized direct MP4/WebM/MP3 link in Home to start.",
+                text = "No active downloads in queue. Paste an authorized Facebook, TikTok, or direct MP4/WebM/MP3 link in Home to start.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -793,6 +892,10 @@ private fun ActiveDownloadsBody(
             val progress = if (item.totalBytes > 0L) {
                 (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
             } else -1f
+            val pctText = if (progress >= 0f) "${(progress * 100).toInt()}%" else "…"
+            val isFailed = item.status == DownloadStatus.FAILED.name
+            val isPaused = item.status == DownloadStatus.PAUSED.name
+            val isActive = item.status == DownloadStatus.DOWNLOADING.name || item.status == DownloadStatus.QUEUED.name
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -803,19 +906,40 @@ private fun ActiveDownloadsBody(
                         Icon(
                             if (item.isAudioOnly) Icons.Rounded.Audiotrack else Icons.Rounded.VideoFile,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(item.fileName, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                text = "${item.status} · ${item.formatLabel}" +
-                                    if (!item.errorMessage.isNullOrBlank()) " · ${item.errorMessage}" else "",
+                                item.fileName,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${item.status} · ${item.platform} · ${item.formatLabel}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (item.status == DownloadStatus.FAILED.name) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2
+                                color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
                             )
                         }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Text(
+                                text = pctText,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    if (!item.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = item.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     if (progress >= 0f) {
                         LinearProgressIndicator(
@@ -827,28 +951,55 @@ private fun ActiveDownloadsBody(
                             modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(999.dp))
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "${formatTransferSize(item.downloadedBytes)}" +
-                                (if (item.totalBytes > 0L) " / ${formatTransferSize(item.totalBytes)}" else "") +
-                                if (item.status == DownloadStatus.DOWNLOADING.name) " · ${formatSpeed(item.speedBytesPerSec)} · ETA ${formatEta(item.etaSeconds)}" else "",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        Row {
-                            if (item.status == DownloadStatus.DOWNLOADING.name || item.status == DownloadStatus.QUEUED.name) {
-                                IconButton(onClick = { onPause(item.id) }) {
-                                    Icon(Icons.Rounded.Pause, contentDescription = "Pause")
-                                }
-                                IconButton(onClick = { onCancel(item.id) }) {
-                                    Icon(Icons.Rounded.Cancel, contentDescription = "Cancel")
-                                }
-                            } else {
-                                IconButton(onClick = { onResume(item.id) }) {
-                                    Icon(Icons.Rounded.Refresh, contentDescription = "Resume or Retry")
-                                }
-                                IconButton(onClick = { onDelete(item) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove")
-                                }
+                    Text(
+                        text = "${formatTransferSize(item.downloadedBytes)}" +
+                            (if (item.totalBytes > 0L) " / ${formatTransferSize(item.totalBytes)}" else "") +
+                            if (item.status == DownloadStatus.DOWNLOADING.name) " · ${formatSpeed(item.speedBytesPerSec)} · ETA ${formatEta(item.etaSeconds)}" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isActive) {
+                            OutlinedButton(
+                                onClick = { onPause(item.id) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Pause")
+                            }
+                            OutlinedButton(
+                                onClick = { onCancel(item.id) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Cancel")
+                            }
+                        } else {
+                            Button(
+                                onClick = { if (isFailed) onRetry(item.id) else onResume(item.id) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    if (isFailed) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (isFailed) "Retry" else if (isPaused) "Resume" else "Restart")
+                            }
+                            OutlinedButton(
+                                onClick = { onDelete(item) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Remove")
                             }
                         }
                     }
@@ -927,6 +1078,7 @@ private fun CompletedDownloadsBody(
 private fun HistoryDownloadsBody(
     items: List<DownloadEntity>,
     onOpenInPlayer: (DownloadEntity) -> Unit,
+    onRetry: (String) -> Unit,
     onClearFinished: () -> Unit,
     onDelete: (DownloadEntity) -> Unit
 ) {
@@ -954,27 +1106,51 @@ private fun HistoryDownloadsBody(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(items, key = { it.id }) { item ->
+                    val isDone = item.status == DownloadStatus.COMPLETED.name
+                    val canRetry = item.status == DownloadStatus.FAILED.name || item.status == DownloadStatus.CANCELLED.name
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = item.status == DownloadStatus.COMPLETED.name) { onOpenInPlayer(item) }
+                            .clickable(enabled = isDone) { onOpenInPlayer(item) }
                     ) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = if (item.status == DownloadStatus.COMPLETED.name) Icons.Rounded.CheckCircle else Icons.Rounded.Info,
+                                imageVector = when {
+                                    isDone -> Icons.Rounded.CheckCircle
+                                    item.status == DownloadStatus.FAILED.name -> Icons.Rounded.ErrorOutline
+                                    else -> Icons.Rounded.Info
+                                },
                                 contentDescription = null,
-                                tint = if (item.status == DownloadStatus.COMPLETED.name) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurfaceVariant
+                                tint = when {
+                                    isDone -> Color(0xFF4ADE80)
+                                    item.status == DownloadStatus.FAILED.name -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.fileName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    text = "${item.status} · ${formatTransferSize(item.totalBytes)} · ${sdf.format(Date(item.updatedAtMs))}",
+                                    text = "${item.status} · ${item.platform} · ${formatTransferSize(item.totalBytes)} · ${sdf.format(Date(item.updatedAtMs))}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (!item.errorMessage.isNullOrBlank()) {
+                                    Text(
+                                        text = item.errorMessage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (canRetry) {
+                                IconButton(onClick = { onRetry(item.id) }) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Retry")
+                                }
                             }
                             IconButton(onClick = { onDelete(item) }) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete")

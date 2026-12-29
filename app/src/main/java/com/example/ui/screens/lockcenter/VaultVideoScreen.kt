@@ -1,0 +1,411 @@
+package com.example.ui.screens.lockcenter
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.VideoCall
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.MediaItemModel
+import com.example.data.formatDuration
+import com.example.security.VaultEntry
+import com.example.security.VaultRepository
+import com.example.ui.components.VideoListRow
+import com.example.ui.theme.AzureBlue
+import com.example.ui.theme.CyanContainer
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ErrorRed
+import com.example.ui.theme.ObsidianCanvas
+import com.example.ui.theme.SlateContainer
+import com.example.ui.theme.SlateOutline
+import kotlinx.coroutines.launch
+
+@Composable
+fun VaultVideoScreen(
+    encryptedVideos: List<VaultEntry>,
+    legacyPrivateVideos: List<MediaItemModel>,
+    vaultRepository: VaultRepository,
+    onImportVideos: (List<Uri>) -> Unit,
+    onPlayDecryptedVideo: (MediaItemModel) -> Unit,
+    onRestoreVaultVideo: (VaultEntry) -> Unit,
+    onDeleteVaultVideo: (VaultEntry) -> Unit,
+    onPlayLegacyVideo: (MediaItemModel, List<MediaItemModel>) -> Unit,
+    onRestoreLegacyVideo: (MediaItemModel) -> Unit,
+    onToggleLegacyFavorite: (MediaItemModel) -> Unit,
+    onShareLegacy: (MediaItemModel) -> Unit,
+    onRenameLegacy: (MediaItemModel) -> Unit,
+    onDeleteLegacy: (MediaItemModel) -> Unit,
+    onInfoLegacy: (MediaItemModel) -> Unit,
+    onAddPlaylistLegacy: (MediaItemModel) -> Unit,
+    onAddQueueLegacy: (MediaItemModel) -> Unit,
+    onPlayAudioLegacy: (MediaItemModel, List<MediaItemModel>) -> Unit,
+    onBack: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var preparingEntry by remember { mutableStateOf<VaultEntry?>(null) }
+    var prepareProgress by remember { mutableFloatStateOf(0f) }
+    var prepareError by remember { mutableStateOf<String?>(null) }
+    var restoreConfirm by remember { mutableStateOf<VaultEntry?>(null) }
+    var deleteConfirm by remember { mutableStateOf<VaultEntry?>(null) }
+
+    val multiVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 25)
+    ) { uris ->
+        if (uris.isNotEmpty()) onImportVideos(uris)
+    }
+
+    fun launchSecurePlayback(entry: VaultEntry) {
+        preparingEntry = entry
+        prepareProgress = 0f
+        prepareError = null
+        scope.launch {
+            vaultRepository.prepareVideoPlaybackFile(entry) { frac ->
+                prepareProgress = frac
+            }.onSuccess { sandboxFile ->
+                preparingEntry = null
+                val nowSec = entry.addedAtMs / 1000L
+                val model = MediaItemModel(
+                    id = "vault_${entry.id}",
+                    uriString = Uri.fromFile(sandboxFile).toString(),
+                    title = entry.originalName,
+                    fileName = entry.originalName,
+                    folderName = "Private Vault",
+                    folderPath = sandboxFile.parent ?: "",
+                    mimeType = entry.mimeType,
+                    durationMs = entry.durationMs,
+                    sizeBytes = entry.originalSizeBytes,
+                    dateAddedSec = nowSec,
+                    dateModifiedSec = nowSec,
+                    isVideo = true,
+                    width = entry.width,
+                    height = entry.height,
+                    isPrivate = true
+                )
+                onPlayDecryptedVideo(model)
+            }.onFailure { err ->
+                prepareError = err.message ?: "Unable to decrypt video for playback."
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianCanvas)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.testTag("video_vault_back")) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Video Vault",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Text(
+                        text = "${encryptedVideos.size} encrypted video${if (encryptedVideos.size == 1) "" else "s"} · Chunked AES-256-GCM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricCyan
+                    )
+                }
+            }
+
+            if (encryptedVideos.isEmpty() && legacyPrivateVideos.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    PulsingShieldBadge(size = 84.dp)
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        text = "No Locked Videos Yet",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Select one or multiple videos to encrypt in chunks and play securely inside WAQAS VIDEO PLAYER. Large 4K videos are streamed safely without crashing.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Button(
+                        onClick = {
+                            multiVideoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
+                        },
+                        modifier = Modifier.testTag("video_vault_import_btn")
+                    ) {
+                        Icon(Icons.Rounded.VideoCall, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Lock Videos")
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(encryptedVideos, key = { it.id }) { entry ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { launchSecurePlayback(entry) },
+                            shape = RoundedCornerShape(16.dp),
+                            color = SlateContainer
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .border(1.dp, SlateOutline.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(CyanContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.PlayCircle,
+                                        contentDescription = null,
+                                        tint = ElectricCyan,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.originalName,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = ElectricCyan,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                append("AES-256")
+                                                if (entry.originalSizeBytes > 0) append(" · ${formatVaultBytes(entry.originalSizeBytes)}")
+                                                if (entry.durationMs > 0) append(" · ${formatDuration(entry.durationMs)}")
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { restoreConfirm = entry }) {
+                                    Icon(Icons.Rounded.Restore, contentDescription = "Restore to gallery", tint = ElectricCyan)
+                                }
+                                IconButton(onClick = { deleteConfirm = entry }) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete video", tint = ErrorRed)
+                                }
+                            }
+                        }
+                    }
+
+                    if (legacyPrivateVideos.isNotEmpty()) {
+                        item {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            HorizontalDivider(color = SlateOutline.copy(alpha = 0.5f))
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Previously Hidden Videos (${legacyPrivateVideos.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = AzureBlue
+                            )
+                        }
+                        items(legacyPrivateVideos, key = { "legacy_${it.id}" }) { item ->
+                            VideoListRow(
+                                item = item,
+                                onClick = { onPlayLegacyVideo(item, legacyPrivateVideos) },
+                                onFavoriteClick = { onToggleLegacyFavorite(item) },
+                                onShareClick = { onShareLegacy(item) },
+                                onRenameClick = { onRenameLegacy(item) },
+                                onDeleteClick = { onDeleteLegacy(item) },
+                                onInfoClick = { onInfoLegacy(item) },
+                                onAddPlaylistClick = { onAddPlaylistLegacy(item) },
+                                onAddQueueClick = { onAddQueueLegacy(item) },
+                                onPlayAudioClick = { onPlayAudioLegacy(item, legacyPrivateVideos) },
+                                onTogglePrivateClick = { onRestoreLegacyVideo(item) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (encryptedVideos.isNotEmpty() || legacyPrivateVideos.isNotEmpty()) {
+            FloatingActionButton(
+                onClick = {
+                    multiVideoPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                    )
+                },
+                containerColor = ElectricCyan,
+                contentColor = ObsidianCanvas,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 20.dp, bottom = 24.dp)
+                    .testTag("video_vault_fab")
+            ) {
+                Icon(Icons.Rounded.VideoCall, contentDescription = "Lock more videos")
+            }
+        }
+    }
+
+    if (preparingEntry != null) {
+        AlertDialog(
+            onDismissRequest = { if (prepareError != null) preparingEntry = null },
+            containerColor = SlateContainer,
+            title = { Text(if (prepareError != null) "Playback Error" else "Unlocking Video") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (prepareError != null) {
+                        Text(prepareError!!, color = ErrorRed, style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        Text(
+                            "Decrypting \"${preparingEntry!!.originalName}\" into isolated app playback sandbox…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LinearProgressIndicator(
+                            progress = { prepareProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = ElectricCyan
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (prepareError != null) {
+                    TextButton(onClick = { preparingEntry = null }) { Text("Close") }
+                }
+            }
+        )
+    }
+
+    restoreConfirm?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { restoreConfirm = null },
+            containerColor = SlateContainer,
+            title = { Text("Restore Video to Gallery?") },
+            text = {
+                Text(
+                    "\"${entry.originalName}\" will be decrypted to Movies/WAQAS RESTORED and removed from the vault after checksum verification.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            dismissButton = { TextButton(onClick = { restoreConfirm = null }) { Text("Cancel") } },
+            confirmButton = {
+                Button(onClick = {
+                    onRestoreVaultVideo(entry)
+                    restoreConfirm = null
+                }) { Text("Restore") }
+            }
+        )
+    }
+
+    deleteConfirm?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirm = null },
+            containerColor = SlateContainer,
+            title = { Text("Delete Private Video?") },
+            text = {
+                Text(
+                    "\"${entry.originalName}\" will be permanently removed from your encrypted vault.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            dismissButton = { TextButton(onClick = { deleteConfirm = null }) { Text("Cancel") } },
+            confirmButton = {
+                Button(onClick = {
+                    onDeleteVaultVideo(entry)
+                    deleteConfirm = null
+                }) { Text("Delete", color = ErrorRed) }
+            }
+        )
+    }
+}
+
+private fun formatVaultBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(java.util.Locale.US, "%.1f MB", mb)
+    return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+}

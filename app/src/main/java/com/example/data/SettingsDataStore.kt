@@ -37,6 +37,9 @@ class SettingsDataStore(private val context: Context) {
         val SORT_DIR = stringPreferencesKey("sort_direction")
         val PIN_HASH = stringPreferencesKey("private_pin_hash")
         val PIN_SALT = stringPreferencesKey("private_pin_salt")
+        val VOLUME_BOOST_PERCENT = androidx.datastore.preferences.core.intPreferencesKey("volume_boost_percent")
+        val VOLUME_BOOST_GESTURE = booleanPreferencesKey("volume_boost_gesture_enabled")
+        val UPDATE_REPO = stringPreferencesKey("update_github_repo")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -69,7 +72,10 @@ class SettingsDataStore(private val context: Context) {
             }.getOrDefault(SortField.DATE),
             sortDirection = runCatching {
                 SortDirection.valueOf(prefs[Keys.SORT_DIR] ?: SortDirection.DESC.name)
-            }.getOrDefault(SortDirection.DESC)
+            }.getOrDefault(SortDirection.DESC),
+            volumeBoostPercent = (prefs[Keys.VOLUME_BOOST_PERCENT] ?: 100).coerceIn(100, 200),
+            volumeBoostGestureEnabled = prefs[Keys.VOLUME_BOOST_GESTURE] ?: true,
+            updateRepo = prefs[Keys.UPDATE_REPO].orEmpty()
         )
     }
 
@@ -129,6 +135,18 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    suspend fun setVolumeBoostPercent(percent: Int) {
+        context.dataStore.edit { it[Keys.VOLUME_BOOST_PERCENT] = percent.coerceIn(100, 200) }
+    }
+
+    suspend fun setVolumeBoostGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.VOLUME_BOOST_GESTURE] = enabled }
+    }
+
+    suspend fun setUpdateRepo(repo: String) {
+        context.dataStore.edit { it[Keys.UPDATE_REPO] = repo.trim() }
+    }
+
     suspend fun savePin(pin: String) {
         val salt = ByteArray(16)
         SecureRandom().nextBytes(salt)
@@ -147,6 +165,14 @@ class SettingsDataStore(private val context: Context) {
         val expected = Base64.decode(hashB64, Base64.NO_WRAP)
         val candidate = derivePinHash(pin, salt)
         return MessageDigest.isEqual(expected, candidate)
+    }
+
+    suspend fun readLegacyPinHashAndSalt(): Pair<String, String>? {
+        val prefs = context.dataStore.data.first()
+        val hash = prefs[Keys.PIN_HASH] ?: return null
+        val salt = prefs[Keys.PIN_SALT] ?: return null
+        if (hash.isBlank() || salt.isBlank()) return null
+        return hash to salt
     }
 
     private fun derivePinHash(pin: String, salt: ByteArray): ByteArray {

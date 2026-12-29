@@ -22,6 +22,10 @@ class AppContainer(context: Application) {
         repository = mediaRepository,
         settingsStore = settingsDataStore
     )
+    val securityPreferences: com.example.security.SecurityPreferences =
+        com.example.security.SecurityPreferences(context, settingsDataStore)
+    val vaultRepository: com.example.security.VaultRepository =
+        com.example.security.VaultRepository(context)
     val appDao = database.appDao()
 }
 

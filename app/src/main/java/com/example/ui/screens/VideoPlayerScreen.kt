@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -37,16 +38,21 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BrightnessHigh
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
@@ -57,8 +63,11 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
@@ -72,6 +81,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,10 +112,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -126,6 +139,7 @@ import com.example.data.PlayerUiState
 import com.example.data.SubtitleStyleConfig
 import com.example.data.formatDuration
 import com.example.player.PlaybackController
+import com.example.player.VolumeBoostEngine
 import kotlinx.coroutines.delay
 import org.videolan.libvlc.util.VLCVideoLayout
 import kotlin.math.abs
@@ -182,6 +196,10 @@ fun VideoPlayerScreen(
     var showSubtitleDialog by remember { mutableStateOf(false) }
     var showQueueDialog by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var showVolumeBoostDialog by remember { mutableStateOf(false) }
+    @Suppress("DEPRECATION")
+    val clipboardManager = LocalClipboardManager.current
 
     BackHandler {
         if (isLocked) {
@@ -204,6 +222,7 @@ fun VideoPlayerScreen(
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             controller.attachVlcLayout(null)
+            controller.attachExoPlayerView(null)
         }
     }
 
@@ -219,11 +238,14 @@ fun VideoPlayerScreen(
         showVideoTrackDialog,
         showSubtitleDialog,
         showQueueDialog,
-        showSleepDialog
+        showSleepDialog,
+        showDiagnosticsDialog,
+        showVolumeBoostDialog
     ) {
         if (controlsVisible && playerState.isPlaying && hudType == null &&
             !showSpeedDialog && !showAspectDialog && !showAudioDialog &&
-            !showVideoTrackDialog && !showSubtitleDialog && !showQueueDialog && !showSleepDialog
+            !showVideoTrackDialog && !showSubtitleDialog && !showQueueDialog &&
+            !showSleepDialog && !showDiagnosticsDialog && !showVolumeBoostDialog
         ) {
             delay(3500L)
             controlsVisible = false
@@ -266,16 +288,21 @@ fun VideoPlayerScreen(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
+                        controller.attachExoPlayerView(this)
                     }
                 },
                 update = { pv ->
                     pv.player = exoPlayer
+                    controller.attachExoPlayerView(pv)
                     pv.resizeMode = when (playerState.aspectRatio) {
                         AspectRatioMode.FIT, AspectRatioMode.ORIGINAL -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                         AspectRatioMode.FILL, AspectRatioMode.RATIO_16_9, AspectRatioMode.RATIO_4_3 ->
                             AspectRatioFrameLayout.RESIZE_MODE_FILL
                         AspectRatioMode.ZOOM_CROP -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     }
+                },
+                onRelease = {
+                    controller.attachExoPlayerView(null)
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -412,17 +439,30 @@ fun VideoPlayerScreen(
                                         hudFraction = next
                                         hudText = "${(next * 100).toInt()}%"
                                     } else {
-                                        // Volume (right vertical swipe)
+                                        // Volume & optional MX-style Volume Boost (right vertical swipe)
                                         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                        val deltaVol = (step * maxVolume * 1.6f)
-                                        val newVol = (curVol + if (deltaVol > 0.25f) 1 else if (deltaVol < -0.25f) -1 else 0)
-                                            .coerceIn(0, maxVolume)
-                                        if (newVol != curVol) {
-                                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+                                        val curBoost = playerState.volumeBoostPercent
+                                        val boostGestureOn = settings.volumeBoostGestureEnabled
+                                        if (boostGestureOn && ((step > 0f && curVol >= maxVolume) || (step < 0f && curBoost > 100))) {
+                                            val boostStep = (step * 140f).toInt()
+                                            if (boostStep != 0) {
+                                                val nextBoost = (curBoost + boostStep).coerceIn(100, 200)
+                                                controller.setVolumeBoostPercent(nextBoost, persist = false)
+                                                hudType = GestureHudType.VOLUME
+                                                hudFraction = (nextBoost / 200f).coerceIn(0f, 1f)
+                                                hudText = if (nextBoost > 100) "Boost $nextBoost%" else "100%"
+                                            }
+                                        } else {
+                                            val deltaVol = (step * maxVolume * 1.6f)
+                                            val newVol = (curVol + if (deltaVol > 0.25f) 1 else if (deltaVol < -0.25f) -1 else 0)
+                                                .coerceIn(0, maxVolume)
+                                            if (newVol != curVol) {
+                                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
+                                            }
+                                            hudType = GestureHudType.VOLUME
+                                            hudFraction = newVol.toFloat() / maxVolume.toFloat()
+                                            hudText = "${(hudFraction * 100).toInt()}%"
                                         }
-                                        hudType = GestureHudType.VOLUME
-                                        hudFraction = newVol.toFloat() / maxVolume.toFloat()
-                                        hudText = "${(hudFraction * 100).toInt()}%"
                                     }
                                 }
                             }
@@ -503,57 +543,93 @@ fun VideoPlayerScreen(
             }
         }
 
-        // Safe Playback Error Overlay
+        // Safe Playback Error Overlay with real diagnostic info & engine/SW fallback controls
         if (playerState.errorMessage != null && !isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.85f)),
+                    .background(Color.Black.copy(alpha = 0.88f)),
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
                     shape = RoundedCornerShape(22.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.padding(24.dp)
+                    modifier = Modifier.padding(20.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(24.dp),
+                        modifier = Modifier.padding(22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
                             Icons.Rounded.ErrorOutline,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(44.dp)
+                            modifier = Modifier.size(42.dp)
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
                             text = stringResource(R.string.player_error_title),
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = playerState.errorMessage,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.titleLarge,
                             textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        val alternate = if (playerState.activeEngine == PlaybackEngine.MEDIA3) {
-                            PlaybackEngine.LIBVLC
-                        } else {
-                            PlaybackEngine.MEDIA3
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = playerState.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Start
+                            )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = { controller.switchEngine(alternate) }) {
-                                Text("Use ${if (alternate == PlaybackEngine.LIBVLC) "LibVLC" else "Media3"}")
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { controller.switchEngine(PlaybackEngine.LIBVLC, forceSoftware = true) },
+                                modifier = Modifier.testTag("player_error_vlc_sw_btn")
+                            ) {
+                                Text("LibVLC (SW)", maxLines = 1, softWrap = false)
                             }
+                            if (playerState.activeEngine == PlaybackEngine.LIBVLC) {
+                                OutlinedButton(onClick = { controller.switchEngine(PlaybackEngine.MEDIA3) }) {
+                                    Text("Use Media3", maxLines = 1, softWrap = false)
+                                }
+                            } else {
+                                OutlinedButton(onClick = { controller.switchEngine(PlaybackEngine.LIBVLC, forceSoftware = false) }) {
+                                    Text("LibVLC (HW)", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             OutlinedButton(onClick = { controller.retryCurrent() }) {
-                                Text(stringResource(R.string.action_retry))
+                                Text(stringResource(R.string.action_retry), maxLines = 1, softWrap = false)
                             }
-                        }
-                        TextButton(onClick = onClose, modifier = Modifier.padding(top = 6.dp)) {
-                            Text(stringResource(R.string.action_back))
+                            OutlinedButton(
+                                onClick = { showDiagnosticsDialog = true },
+                                modifier = Modifier.testTag("player_error_logs_btn")
+                            ) {
+                                Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Logs", maxLines = 1, softWrap = false)
+                            }
+                            TextButton(onClick = onClose) {
+                                Text(stringResource(R.string.action_back), maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }
@@ -620,6 +696,9 @@ fun VideoPlayerScreen(
                             Text(
                                 text = buildString {
                                     append(if (playerState.activeEngine == PlaybackEngine.LIBVLC) "LibVLC" else "Media3")
+                                    if (playerState.activeDecoderLabel.isNotBlank()) {
+                                        append(" (${playerState.activeDecoderLabel})")
+                                    }
                                     if (!playerState.detectedContainerInfo.isNullOrBlank()) {
                                         append(" · ${playerState.detectedContainerInfo}")
                                     }
@@ -888,6 +967,25 @@ fun VideoPlayerScreen(
                             }) {
                                 Icon(Icons.Rounded.ScreenRotation, contentDescription = stringResource(R.string.player_rotate), tint = Color.White)
                             }
+                            IconButton(
+                                onClick = { controller.captureScreenshot() },
+                                enabled = !playerState.isCapturingScreenshot,
+                                modifier = Modifier.testTag("player_screenshot_btn")
+                            ) {
+                                if (playerState.isCapturingScreenshot) {
+                                    CircularProgressIndicator(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Rounded.PhotoCamera,
+                                        contentDescription = "Take screenshot",
+                                        tint = Color.White
+                                    )
+                                }
+                            }
                             IconButton(onClick = onEnterPip, modifier = Modifier.testTag("player_pip_btn")) {
                                 Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = stringResource(R.string.player_pip), tint = Color.White)
                             }
@@ -901,6 +999,52 @@ fun VideoPlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            TextButton(
+                                onClick = { showVolumeBoostDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("player_volume_boost_btn")
+                            ) {
+                                val boostActive = playerState.volumeBoostPercent > 100
+                                val boostTint = when {
+                                    playerState.isMuted -> Color(0xFFFF7043)
+                                    playerState.volumeBoostPercent > 150 -> Color(0xFFFF5252)
+                                    boostActive -> Color(0xFFFFB74D)
+                                    else -> Color.White
+                                }
+                                Icon(
+                                    imageVector = if (playerState.isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                                    contentDescription = "Volume Booster",
+                                    tint = boostTint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = when {
+                                        playerState.isMuted -> "Muted"
+                                        boostActive -> "Boost ${playerState.volumeBoostPercent}%"
+                                        else -> "Boost"
+                                    },
+                                    color = boostTint,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            TextButton(
+                                onClick = { controller.captureScreenshot() },
+                                enabled = !playerState.isCapturingScreenshot,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    "Shot",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                             TextButton(
                                 onClick = onMinimizeFloating,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -959,6 +1103,21 @@ fun VideoPlayerScreen(
                                         "${playerState.sleepTimerRemainingSec / 60}m"
                                     } else "Sleep",
                                     color = if (playerState.sleepTimerRemainingSec > 0) MaterialTheme.colorScheme.tertiary else Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            TextButton(
+                                onClick = { showDiagnosticsDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("player_logs_btn")
+                            ) {
+                                Icon(Icons.Rounded.BugReport, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    "Logs",
+                                    color = Color.White,
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                     softWrap = false
@@ -1369,6 +1528,251 @@ fun VideoPlayerScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showSleepDialog = false }) { Text(stringResource(R.string.action_close)) }
+            }
+        )
+    }
+
+    // Playback Diagnostics Dialog (codec, container, profile, URI, fallback & error logs)
+    if (showDiagnosticsDialog) {
+        val logText = playerState.diagnosticLog.ifBlank { "No diagnostic entries recorded yet for this item." }
+        AlertDialog(
+            onDismissRequest = { showDiagnosticsDialog = false },
+            title = { Text("Playback Diagnostics") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = buildString {
+                            append("Engine: ${if (playerState.activeEngine == PlaybackEngine.LIBVLC) "LibVLC" else "Media3"}")
+                            if (playerState.activeDecoderLabel.isNotBlank()) {
+                                append(" (${playerState.activeDecoderLabel})")
+                            }
+                            if (!playerState.detectedContainerInfo.isNullOrBlank()) {
+                                append(" | ${playerState.detectedContainerInfo}")
+                            }
+                            if (playerState.videoWidth > 0 && playerState.videoHeight > 0) {
+                                append(" | ${playerState.videoWidth}×${playerState.videoHeight}")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 300.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = logText,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(logText))
+                    }
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Copy Logs")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDiagnosticsDialog = false }) { Text(stringResource(R.string.action_close)) }
+            }
+        )
+    }
+
+    // MX Player-Style Volume Booster Dialog (100% - 200% real amplification + anti-clipping limiter)
+    if (showVolumeBoostDialog) {
+        val boost = playerState.volumeBoostPercent
+        val muted = playerState.isMuted
+        val dbLabel = VolumeBoostEngine.computeGainDbLabel(boost, playerState.audioLimiterActive)
+        val engineLabel = if (playerState.activeEngine == PlaybackEngine.LIBVLC) {
+            "LibVLC Native Pre-Amp"
+        } else {
+            if (playerState.audioLimiterActive) "Media3 LoudnessEnhancer + Limiter" else "Media3 LoudnessEnhancer (Soft-Cap)"
+        }
+        val levelColor = when {
+            muted -> Color(0xFFFF7043)
+            boost > 150 -> Color(0xFFFF5252)
+            boost > 100 -> Color(0xFFFFB74D)
+            else -> MaterialTheme.colorScheme.primary
+        }
+
+        AlertDialog(
+            onDismissRequest = { showVolumeBoostDialog = false },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(
+                        imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = null,
+                        tint = levelColor
+                    )
+                    Text("Volume Booster")
+                }
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = if (muted) "MUTED" else "$boost%",
+                        style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                        color = levelColor,
+                        modifier = Modifier.testTag("volume_boost_percent_text")
+                    )
+                    Text(
+                        text = "$engineLabel · $dbLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+
+                    // Smooth slider with +/- buttons
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = { controller.adjustVolumeBoostBy(-VolumeBoostEngine.STEP_PERCENT) },
+                            enabled = boost > VolumeBoostEngine.MIN_BOOST_PERCENT,
+                            modifier = Modifier.testTag("volume_boost_minus_btn")
+                        ) {
+                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease volume boost")
+                        }
+                        Slider(
+                            value = boost.toFloat(),
+                            onValueChange = { controller.setVolumeBoostPercent(it.toInt(), persist = false) },
+                            onValueChangeFinished = { controller.setVolumeBoostPercent(playerState.volumeBoostPercent, persist = true) },
+                            valueRange = 100f..200f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = levelColor,
+                                activeTrackColor = levelColor
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("volume_boost_slider")
+                        )
+                        IconButton(
+                            onClick = { controller.adjustVolumeBoostBy(VolumeBoostEngine.STEP_PERCENT) },
+                            enabled = boost < VolumeBoostEngine.MAX_BOOST_PERCENT,
+                            modifier = Modifier.testTag("volume_boost_plus_btn")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Increase volume boost")
+                        }
+                    }
+
+                    // Quick levels: 100%, 125%, 150%, 175%, 200%
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        VolumeBoostEngine.QUICK_LEVELS.forEach { level ->
+                            FilterChip(
+                                selected = !muted && boost == level,
+                                onClick = { controller.setVolumeBoostPercent(level) },
+                                label = { Text("$level%", maxLines = 1, softWrap = false) },
+                                modifier = Modifier.testTag("volume_boost_chip_$level")
+                            )
+                        }
+                    }
+
+                    // Mute & Reset buttons
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { controller.toggleMute() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("volume_boost_mute_btn")
+                        ) {
+                            Icon(
+                                imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (muted) "Unmute" else "Mute", maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { controller.resetVolumeBoost() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("volume_boost_reset_btn")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Reset 100%", maxLines = 1, softWrap = false)
+                        }
+                    }
+
+                    // Optional volume boost gesture toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Swipe Boost Gesture", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                "Swipe up on right side above 100% volume to boost",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.volumeBoostGestureEnabled,
+                            onCheckedChange = { controller.setVolumeBoostGestureEnabled(it) }
+                        )
+                    }
+
+                    // Safety Warning Banner
+                    if (boost > 100 && !muted) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = levelColor.copy(alpha = 0.14f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, levelColor.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = levelColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "High volume may damage your hearing or speakers. Audio limiting is active to minimize distortion and clipping.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVolumeBoostDialog = false }) { Text(stringResource(R.string.action_close)) }
             }
         )
     }

@@ -208,7 +208,10 @@ data class AppSettings(
     val subtitleStyle: SubtitleStyleConfig = SubtitleStyleConfig(),
     val isGridLayout: Boolean = false,
     val sortField: SortField = SortField.DATE,
-    val sortDirection: SortDirection = SortDirection.DESC
+    val sortDirection: SortDirection = SortDirection.DESC,
+    val volumeBoostPercent: Int = 100,
+    val volumeBoostGestureEnabled: Boolean = true,
+    val updateRepo: String = ""
 )
 
 data class PlayerUiState(
@@ -226,10 +229,16 @@ data class PlayerUiState(
     val videoHeight: Int = 0,
     val videoTracks: List<TrackOption> = emptyList(),
     val detectedContainerInfo: String? = null,
+    val activeDecoderLabel: String = "",
+    val diagnosticLog: String = "",
+    val isCapturingScreenshot: Boolean = false,
     val isProprietaryWrapperWarning: Boolean = false,
     val audioTracks: List<TrackOption> = emptyList(),
     val subtitleTracks: List<TrackOption> = emptyList(),
     val audioDelayMs: Long = 0L,
+    val volumeBoostPercent: Int = 100,
+    val isMuted: Boolean = false,
+    val audioLimiterActive: Boolean = false,
     val externalSubtitleName: String? = null,
     val externalSubtitleUri: String? = null,
     val activeSubtitleText: String? = null,

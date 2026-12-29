@@ -402,6 +402,10 @@ class MainViewModel(
         viewModelScope.launch { settingsStore.setSubtitleStyle(style) }
     }
 
+    fun setUpdateRepo(repo: String) {
+        viewModelScope.launch { settingsStore.setUpdateRepo(repo) }
+    }
+
     fun clearHistory() {
         viewModelScope.launch {
             repository.clearHistory()

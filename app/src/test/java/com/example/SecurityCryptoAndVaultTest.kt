@@ -1,0 +1,207 @@
+package com.example
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.security.AppLockManager
+import com.example.security.SecurityCrypto
+import com.example.security.SecurityPreferences
+import com.example.security.VaultMediaType
+import com.example.security.VaultRepository
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.security.SecureRandom
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SecurityCryptoAndVaultTest {
+
+    private fun testAesKey(): SecretKey {
+        val gen = KeyGenerator.getInstance("AES")
+        gen.init(256, SecureRandom())
+        return gen.generateKey()
+    }
+
+    @Test
+    fun pinHashing_verifiesCorrectAndRejectsWrongAndSupportsLegacyIterations() {
+        val modern = SecurityCrypto.hashSecret("246810", SecurityCrypto.PIN_PBKDF2_ITERATIONS)
+        assertTrue(SecurityCrypto.verifySecret("246810", modern.saltBase64, modern.hashBase64, modern.iterations))
+        assertFalse(SecurityCrypto.verifySecret("246811", modern.saltBase64, modern.hashBase64, modern.iterations))
+        assertFalse(SecurityCrypto.verifySecret("", modern.saltBase64, modern.hashBase64, modern.iterations))
+
+        val legacy = SecurityCrypto.hashSecret("1234", SecurityCrypto.LEGACY_PIN_PBKDF2_ITERATIONS)
+        assertTrue(SecurityCrypto.verifySecret("1234", legacy.saltBase64, legacy.hashBase64, legacy.iterations))
+        assertFalse(SecurityCrypto.verifySecret("9999", legacy.saltBase64, legacy.hashBase64, legacy.iterations))
+    }
+
+    @Test
+    fun recoveryCode_generatesAndNormalizesProperly() {
+        val code = SecurityCrypto.generateRecoveryCode()
+        assertEquals(14, code.length) // XXXX-XXXX-XXXX
+        assertEquals('-', code[4])
+        assertEquals('-', code[9])
+        val normalized = SecurityCrypto.normalizeRecoveryCode("  ${code.lowercase()}  ")
+        assertEquals(12, normalized.length)
+        assertTrue(normalized.all { it in 'A'..'Z' || it in '0'..'9' })
+    }
+
+    @Test
+    fun chunkedAesGcm_roundTripsMultiChunkLargeStreamAndDetectsTampering() {
+        val key = testAesKey()
+        // 650 KB across 3 chunks (256 KB + 256 KB + 138 KB)
+        val original = ByteArray(650 * 1024).also { SecureRandom().nextBytes(it) }
+        val encOut = ByteArrayOutputStream()
+        val encSummary = SecurityCrypto.encryptStream(
+            input = ByteArrayInputStream(original),
+            output = encOut,
+            key = key,
+            expectedTotalBytes = original.size.toLong()
+        )
+        assertEquals(original.size.toLong(), encSummary.plaintextBytes)
+        assertEquals(3, encSummary.chunkCount)
+        val encryptedBytes = encOut.toByteArray()
+        assertFalse(original.contentEquals(encryptedBytes))
+
+        val decOut = ByteArrayOutputStream()
+        val decSummary = SecurityCrypto.decryptStream(ByteArrayInputStream(encryptedBytes), decOut, key)
+        assertEquals(encSummary.sha256Hex, decSummary.sha256Hex)
+        assertArrayEquals(original, decOut.toByteArray())
+
+        // Flip 1 byte inside ciphertext -> GCM must reject!
+        val tampered = encryptedBytes.copyOf()
+        tampered[tampered.size / 2] = (tampered[tampered.size / 2].toInt() xor 0xFF).toByte()
+        try {
+            SecurityCrypto.decryptStream(ByteArrayInputStream(tampered), ByteArrayOutputStream(), key)
+            fail("Expected tampered encrypted stream to fail GCM authentication")
+        } catch (_: Throwable) {
+            // Expected
+        }
+
+        // Truncate before end marker -> must reject!
+        val truncated = encryptedBytes.copyOfRange(0, encryptedBytes.size - 16)
+        try {
+            SecurityCrypto.decryptStream(ByteArrayInputStream(truncated), ByteArrayOutputStream(), key)
+            fail("Expected truncated encrypted stream to fail integrity check")
+        } catch (_: IOException) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun vaultRepository_encryptsPhotoAndVideoAndCleansSandbox() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "vault_unit_test_${System.nanoTime()}").apply { mkdirs() }
+        val key = testAesKey()
+        val repo = VaultRepository(context, vaultRootOverride = tempRoot, keyProvider = { key })
+        try {
+            val photoPayload = "FAKE_JPEG_HEADER_SECRET_PHOTO_BYTES_1234567890".toByteArray()
+            val photoEntry = repo.encryptBytesForTest(
+                id = "photo-1",
+                bytes = photoPayload,
+                type = VaultMediaType.PHOTO,
+                name = "secret.jpg",
+                mimeType = "image/jpeg",
+                extension = "jpg"
+            )
+            // Confirm file on disk does NOT contain plaintext
+            val rawEncPhoto = File(File(tempRoot, "photos"), photoEntry.encryptedFileName).readBytes()
+            assertFalse(String(rawEncPhoto, Charsets.ISO_8859_1).contains("SECRET_PHOTO_BYTES"))
+
+            val decryptedPhoto = repo.decryptPhotoBytes(photoEntry).getOrThrow()
+            assertArrayEquals(photoPayload, decryptedPhoto)
+
+            // Video sandbox playback + cleanup
+            val videoPayload = ByteArray(300 * 1024).also { SecureRandom().nextBytes(it) }
+            val videoEntry = repo.encryptBytesForTest(
+                id = "video-1",
+                bytes = videoPayload,
+                type = VaultMediaType.VIDEO,
+                name = "private_clip.mp4",
+                mimeType = "video/mp4",
+                extension = "mp4"
+            )
+            val playbackFile = repo.prepareVideoPlaybackFile(videoEntry).getOrThrow()
+            assertTrue(playbackFile.exists())
+            assertArrayEquals(videoPayload, playbackFile.readBytes())
+
+            repo.clearPlaybackTempFiles()
+            assertFalse(playbackFile.exists())
+
+            // Delete removes encrypted file & index entry
+            repo.deleteEntry(photoEntry).getOrThrow()
+            assertFalse(File(File(tempRoot, "photos"), photoEntry.encryptedFileName).exists())
+            assertEquals(1, repo.entries.value.size)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun securityPreferences_lockoutCooldownAndRelockTimeouts() {
+        assertEquals(0L, SecurityPreferences.computeLockoutCooldownMs(0))
+        assertEquals(0L, SecurityPreferences.computeLockoutCooldownMs(4))
+        assertEquals(30_000L, SecurityPreferences.computeLockoutCooldownMs(5))
+        assertEquals(60_000L, SecurityPreferences.computeLockoutCooldownMs(8))
+        assertEquals(120_000L, SecurityPreferences.computeLockoutCooldownMs(12))
+
+        val base = 1_000_000L
+        assertTrue(SecurityPreferences.shouldRelock(base, base + 100L, 0))
+        assertFalse(SecurityPreferences.shouldRelock(base, base + 10_000L, 30))
+        assertTrue(SecurityPreferences.shouldRelock(base, base + 30_000L, 30))
+        assertFalse(SecurityPreferences.shouldRelock(base, base + 59_000L, 60))
+        assertTrue(SecurityPreferences.shouldRelock(base, base + 60_000L, 60))
+        assertTrue(SecurityPreferences.shouldRelock(base, base + 300_000L, 300))
+    }
+
+    @Test
+    fun appLockManager_preventsLoopsAndRespectsTimeouts() {
+        AppLockManager.clearTemporaryUnlocks()
+        val own = "com.aistudio.waqasplayer.wqsvdp"
+        val launcher = "com.android.launcher3"
+        val locked = setOf("com.whatsapp", "com.android.settings")
+
+        // Never lock self, systemui, launcher, or unlocked apps
+        assertFalse(AppLockManager.shouldLockForegroundPackage(own, own, launcher, locked, 30, 10_000L))
+        assertFalse(AppLockManager.shouldLockForegroundPackage("com.android.systemui", own, launcher, locked, 30, 10_000L))
+        assertFalse(AppLockManager.shouldLockForegroundPackage(launcher, own, launcher, locked, 30, 10_000L))
+        assertFalse(AppLockManager.shouldLockForegroundPackage("com.example.unlocked", own, launcher, locked, 30, 10_000L))
+
+        // Locked app triggers lock
+        assertTrue(AppLockManager.shouldLockForegroundPackage("com.whatsapp", own, launcher, locked, 30, 10_000L))
+
+        // Once unlocked, stays unlocked while active / inside timeout window
+        AppLockManager.markAppUnlocked("com.whatsapp", nowMs = 10_000L)
+        AppLockManager.updateLastObservedForeground("com.whatsapp", own, 30)
+        assertFalse(AppLockManager.shouldLockForegroundPackage("com.whatsapp", own, launcher, locked, 30, 20_000L))
+
+        // After leaving and exceeding timeout, relocks
+        AppLockManager.updateLastObservedForeground(launcher, own, 30)
+        assertTrue(AppLockManager.shouldLockForegroundPackage("com.whatsapp", own, launcher, locked, 30, 45_000L))
+
+        // Settings grace period prevents trapping user while granting permissions
+        AppLockManager.grantSettingsGracePeriod(durationMs = 20_000L)
+        assertFalse(
+            AppLockManager.shouldLockForegroundPackage(
+                "com.android.settings",
+                own,
+                launcher,
+                locked,
+                30,
+                System.currentTimeMillis() + 5_000L
+            )
+        )
+    }
+}

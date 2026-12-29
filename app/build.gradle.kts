@@ -16,8 +16,16 @@ android {
     applicationId = "com.aistudio.waqasplayer.wqsvdp"
     minSdk = 24
     targetSdk = 37
-    versionCode = 5
-    versionName = "1.3.1"
+    versionCode = 7
+    versionName = "1.3.3"
+
+    val rawUpdateRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim()
+    val safeUpdateRepo = if (Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$").matches(rawUpdateRepo)) {
+      rawUpdateRepo
+    } else {
+      ""
+    }
+    buildConfigField("String", "UPDATE_REPO", "\"$safeUpdateRepo\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -87,6 +95,7 @@ dependencies {
   // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
+  implementation(libs.androidx.biometric)
   implementation(libs.androidx.camera.camera2)
   implementation(libs.androidx.camera.core)
   implementation(libs.androidx.camera.lifecycle)
