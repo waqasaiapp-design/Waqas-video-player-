@@ -83,19 +83,46 @@ jobs:
       - name: Ensure Gradle wrapper is executable
         run: chmod +x gradlew
 
-      - name: Restore consistent debug.keystore from debug.keystore.base64
+      - name: Restore consistent debug.keystore from secret or backup
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
+          EXPECTED_SHA256="81:A4:FD:CD:D7:51:0F:7D:DA:AE:33:AC:49:33:EF:A8:4D:F7:F7:72:85:0E:E7:0C:94:0F:FC:FE:07:6B:A2:87"
           if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              tr -d '\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
+            if [ -n "${DEBUG_KEYSTORE_BASE64}" ]; then
+              echo "Restoring debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64..."
+              if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > debug.keystore; then
+                rm -f debug.keystore
+                echo "ERROR: Failed to decode DEBUG_KEYSTORE_BASE64 secret!"
+                exit 1
+              fi
+            elif [ -f debug.keystore.base64 ]; then
+              echo "Restoring debug.keystore from repository debug.keystore.base64..."
+              if ! tr -d ' \t\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore; then
+                rm -f debug.keystore
+                echo "ERROR: Failed to decode debug.keystore.base64 file!"
+                exit 1
+              fi
             else
-              echo "ERROR: debug.keystore.base64 is missing — refusing to generate an incompatible random signing key!"
+              echo "ERROR: Original signing key backup not found!"
+              echo "Add GitHub Actions Secret 'DEBUG_KEYSTORE_BASE64' (Base64 of the original debug.keystore) or restore 'debug.keystore.base64' locally."
+              echo "Refusing to generate an incompatible random signing key."
               exit 1
             fi
           fi
           ls -lh debug.keystore
-          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Owner:|SHA256:" || true
+          CERT_INFO="$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey)"
+          echo "$CERT_INFO" | grep -E "Owner:|SHA256:" || true
+          ACTUAL_SHA256="$(echo "$CERT_INFO" | grep -i 'SHA256:' | head -n 1 | awk '{print toupper($NF)}')"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: Signing key SHA-256 mismatch — refusing to build with an incompatible key!"
+            echo "Expected: $EXPECTED_SHA256"
+            echo "Actual:   ${ACTUAL_SHA256:-unknown}"
+            rm -f debug.keystore
+            exit 1
+          fi
+          echo "Signing key verified: SHA-256 matches original WAQAS VIDEO PLAYER certificate."
 
       - name: Run unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
@@ -155,7 +182,14 @@ jobs:
           echo "=== Signature & zipalign check ==="
           CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
           echo "$CERT_OUT" | head -n 25
-          CERT_SHA256="$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')"
+          CERT_SHA256="$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print tolower($NF)}')"
+          EXPECTED_CERT_HEX="81a4fdcdd7510f7ddaae33ac4933efa84df7f772850ee70c940ffcfe076ba287"
+          if [ "$CERT_SHA256" != "$EXPECTED_CERT_HEX" ]; then
+            echo "ERROR: APK signing certificate mismatch!"
+            echo "Expected: $EXPECTED_CERT_HEX"
+            echo "Actual:   ${CERT_SHA256:-unknown}"
+            exit 1
+          fi
           "$ZIPALIGN" -c -p 4 "$OUT_APK"
 
           echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
