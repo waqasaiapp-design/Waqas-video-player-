@@ -127,43 +127,62 @@ jobs:
       - name: Run unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build Debug APK
+      - name: Build Debug APK & Debug AAB
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: ./gradlew :app:assembleDebug :app:bundleDebug --no-daemon --stacktrace
 
-      - name: Prepare & strictly verify waqas-player-debug.apk
+      - name: Prepare & strictly verify waqas-player-debug.apk and AAB
         id: verify
         run: |
           set -euo pipefail
           SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          SRC_AAB="app/build/outputs/bundle/debug/app-debug.aab"
           if [ ! -s "$SRC_APK" ]; then
             echo "ERROR: Generated APK not found at $SRC_APK"
             exit 1
           fi
+          if [ ! -s "$SRC_AAB" ]; then
+            echo "ERROR: Generated AAB not found at $SRC_AAB"
+            exit 1
+          fi
           mkdir -p build/artifact
           OUT_APK="build/artifact/waqas-player-debug.apk"
+          OUT_AAB="build/artifact/waqas-player-debug.aab"
           cp -f "$SRC_APK" "$OUT_APK"
+          cp -f "$SRC_AAB" "$OUT_AAB"
 
           APK_SIZE="$(wc -c < "$OUT_APK" | tr -d ' ')"
           APK_SHA256="$(sha256sum "$OUT_APK" | awk '{print $1}')"
-          echo "=== File size & SHA-256 ==="
-          echo "Size: $APK_SIZE bytes"
-          echo "SHA-256: $APK_SHA256"
+          AAB_SIZE="$(wc -c < "$OUT_AAB" | tr -d ' ')"
+          echo "=== File sizes & SHA-256 ==="
+          echo "APK Size: $APK_SIZE bytes | SHA-256: $APK_SHA256"
+          echo "AAB Size: $AAB_SIZE bytes"
 
-          echo "=== ZIP integrity & structure check ==="
+          echo "=== APK & AAB ZIP integrity check ==="
           python3 -c "
           import zipfile
-          z = zipfile.ZipFile('$OUT_APK')
-          bad = z.testzip()
-          names = z.namelist()
-          assert bad is None, f'Corrupt ZIP entry: {bad}'
-          assert 'AndroidManifest.xml' in names, 'Missing AndroidManifest.xml'
-          assert 'resources.arsc' in names, 'Missing resources.arsc'
-          assert any(n.endswith('.dex') for n in names), 'Missing DEX files'
-          assert not any(n.startswith('base/manifest/') for n in names), 'File is an AAB, not an APK'
-          print(f'ZIP OK: {len(names)} entries')
+          with zipfile.ZipFile('$OUT_APK') as z:
+              bad = z.testzip()
+              names = z.namelist()
+              assert bad is None, f'Corrupt APK ZIP entry: {bad}'
+              assert 'AndroidManifest.xml' in names, 'Missing AndroidManifest.xml'
+              assert 'resources.arsc' in names, 'Missing resources.arsc'
+              assert any(n.endswith('.dex') for n in names), 'Missing DEX files'
+              assert not any(n.startswith('base/manifest/') for n in names), 'File is an AAB, not an APK'
+              print(f'APK ZIP OK: {len(names)} entries')
+          with zipfile.ZipFile('$OUT_AAB') as z:
+              bad = z.testzip()
+              names = z.namelist()
+              assert bad is None, f'Corrupt AAB ZIP entry: {bad}'
+              assert 'BundleConfig.pb' in names, 'Missing BundleConfig.pb'
+              assert 'base/manifest/AndroidManifest.xml' in names, 'Missing base/manifest/AndroidManifest.xml'
+              dex = sum(1 for n in names if n.startswith('base/dex/') and n.endswith('.dex'))
+              assert dex > 0, 'Missing DEX files in AAB'
+              print(f'AAB ZIP OK: {len(names)} entries, {dex} DEX files')
           "
+          JARSIGN_OUT="$(jarsigner -verify "$OUT_AAB")"
+          echo "$JARSIGN_OUT" | sed -n '1,2p'
 
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           AAPT2="$(find "$SDK_DIR/build-tools" -name aapt2 | sort -V | tail -n 1)"
@@ -172,17 +191,17 @@ jobs:
 
           echo "=== Package & version check ==="
           BADGING="$("$AAPT2" dump badging "$OUT_APK")"
-          echo "$BADGING" | head -n 5
+          echo "$BADGING" | sed -n '1,5p'
           echo "$BADGING" | grep -q "name='com.aistudio.waqasplayer.wqsvdp'" || { echo "ERROR: Wrong package name!"; exit 1; }
-          VER_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
-          VER_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
+          VER_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | sed -n '1p')"
+          VER_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | sed -n '1p')"
           [ -n "$VER_NAME" ] || { echo "ERROR: Missing versionName!"; exit 1; }
           [ "${VER_CODE:-0}" -ge 7 ] || { echo "ERROR: versionCode too low: ${VER_CODE:-none}"; exit 1; }
 
           echo "=== Signature & zipalign check ==="
           CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
-          echo "$CERT_OUT" | head -n 25
-          CERT_SHA256="$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print tolower($NF)}')"
+          echo "$CERT_OUT" | sed -n '1,25p'
+          CERT_SHA256="$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | sed -n '1p' | awk '{print tolower($NF)}')"
           EXPECTED_CERT_HEX="81a4fdcdd7510f7ddaae33ac4933efa84df7f772850ee70c940ffcfe076ba287"
           if [ "$CERT_SHA256" != "$EXPECTED_CERT_HEX" ]; then
             echo "ERROR: APK signing certificate mismatch!"
@@ -193,11 +212,38 @@ jobs:
           "$ZIPALIGN" -c -p 4 "$OUT_APK"
 
           echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          echo "aab_size=$AAB_SIZE" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
           echo "cert_sha256=${CERT_SHA256:-unknown}" >> "$GITHUB_OUTPUT"
-          echo "ALL APK VERIFICATION CHECKS PASSED (v$VER_NAME / Build $VER_CODE)"
+          echo "ALL APK & AAB VERIFICATION CHECKS PASSED (v$VER_NAME / Build $VER_CODE)"
+
+      - name: Build signed Release AAB (when upload keystore secrets are configured)
+        id: release_aab
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${RELEASE_KEYSTORE_BASE64}" ] && [ -n "${STORE_PASSWORD}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            echo "Restoring upload keystore from RELEASE_KEYSTORE_BASE64..."
+            KEY_FILE="$RUNNER_TEMP/my-upload-key.jks"
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > "$KEY_FILE"
+            KEYSTORE_PATH="$KEY_FILE" ./gradlew :app:bundleRelease --no-daemon --stacktrace
+            rm -f "$KEY_FILE"
+            SRC_REL_AAB="app/build/outputs/bundle/release/app-release.aab"
+            [ -s "$SRC_REL_AAB" ] || { echo "ERROR: Release AAB not generated!"; exit 1; }
+            cp -f "$SRC_REL_AAB" build/artifact/waqas-player-release.aab
+            REL_JARSIGN_OUT="$(jarsigner -verify build/artifact/waqas-player-release.aab)"
+            echo "$REL_JARSIGN_OUT" | sed -n '1,2p'
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Note: RELEASE_KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD secrets not set — skipping Play Store release AAB (debug APK & debug AAB already verified)."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload waqas-player-debug.apk artifact
         uses: actions/upload-artifact@v4
@@ -207,14 +253,33 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload waqas-player-debug.aab artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: waqas-player-debug-aab
+          path: build/artifact/waqas-player-debug.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload waqas-player-release.aab artifact
+        if: steps.release_aab.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: waqas-player-release-aab
+          path: build/artifact/waqas-player-release.aab
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Publish versioned GitHub Release (updates permanent Latest Release link)
         env:
           GH_TOKEN: ${{ github.token }}
           VER_NAME: ${{ steps.verify.outputs.version_name }}
           VER_CODE: ${{ steps.verify.outputs.version_code }}
           APK_SIZE: ${{ steps.verify.outputs.apk_size }}
+          AAB_SIZE: ${{ steps.verify.outputs.aab_size }}
           APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
           CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+          REL_BUILT: ${{ steps.release_aab.outputs.built }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -225,23 +290,29 @@ jobs:
 
           - **Package:** \`com.aistudio.waqasplayer.wqsvdp\`
           - **versionCode:** ${VER_CODE}
-          - **APK Filename:** \`waqas-player-debug.apk\`
-          - **APK Size:** ${APK_SIZE} bytes
+          - **APK Filename:** \`waqas-player-debug.apk\` (${APK_SIZE} bytes)
+          - **Debug AAB Filename:** \`waqas-player-debug.aab\` (${AAB_SIZE} bytes)
           - **SHA-256:** \`${APK_SHA256}\`
           - **Signing Cert SHA-256:** \`${CERT_SHA256}\`
           - **Commit:** \`${{ github.sha }}\`
 
           ### Permanent Download Links (Always Latest)
           - **Latest Direct APK:** https://github.com/${REPO}/releases/latest/download/waqas-player-debug.apk
+          - **Latest Direct Debug AAB:** https://github.com/${REPO}/releases/latest/download/waqas-player-debug.aab
           - **Latest Release Page:** https://github.com/${REPO}/releases/latest
           - **Legacy Direct Link:** https://github.com/${REPO}/releases/download/latest-debug/waqas-player-debug.apk
 
-          All unit tests, ZIP integrity, Android manifest/DEX, package name, versionCode, APK v2 signature, and zipalign checks passed before publishing.
+          All unit tests, ZIP integrity, Android manifest/DEX, package name, versionCode, APK v2 signature, zipalign, and AAB integrity checks passed before publishing.
           EOF
+
+          ASSETS=(build/artifact/waqas-player-debug.apk build/artifact/waqas-player-debug.aab)
+          if [ "$REL_BUILT" = "true" ] && [ -s build/artifact/waqas-player-release.aab ]; then
+            ASSETS+=(build/artifact/waqas-player-release.aab)
+          fi
 
           # 1. Create or update the versioned release and mark it as the official Latest Release (keeps history!)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" build/artifact/waqas-player-debug.apk --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" \
               --title "WAQAS VIDEO PLAYER v${VER_NAME} (Build ${VER_CODE})" \
               --notes-file "$NOTES_FILE" \
@@ -249,7 +320,7 @@ jobs:
               --draft=false \
               --latest
           else
-            gh release create "$TAG" build/artifact/waqas-player-debug.apk \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "WAQAS VIDEO PLAYER v${VER_NAME} (Build ${VER_CODE})" \
               --notes-file "$NOTES_FILE" \
               --latest
