@@ -104,5 +104,7 @@ data class CameraUiState(
     val isBackgroundActive: Boolean = false,
     val noticeMessage: String? = null,
     val errorMessage: String? = null,
-    val isScreenOpen: Boolean = false
+    val isScreenOpen: Boolean = false,
+    val isUnlocked: Boolean = false,
+    val isVerifyingPassword: Boolean = false
 )

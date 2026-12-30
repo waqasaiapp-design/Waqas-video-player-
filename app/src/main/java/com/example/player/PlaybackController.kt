@@ -91,6 +91,11 @@ class PlaybackController(
     private var lastSaveTimeMs = 0L
 
     // Per-item fallback chain tracking (prevents infinite loops while guaranteeing HW->SW & cross-engine fallback)
+    private var playbackGeneration = 0
+    private var vlcStartTimestampMs = 0L
+    private var vlcHasVout = false
+    private var pendingVlcStartRunnable: Runnable? = null
+    private var vlcWatchdogRunnable: Runnable? = null
     private var triedMedia3 = false
     private var triedVlcHw = false
     private var triedVlcSw = false
@@ -98,10 +103,31 @@ class PlaybackController(
     private var manualEngineSelection = false
     private var autoSwitchedVideoTrack = false
     private var pendingVlcSeekMs: Long = 0L
+    private var isUserScrubbing: Boolean = false
+    private var seekGuardTargetMs: Long = 0L
+    private var seekGuardUntilMs: Long = 0L
+    private var lastSeekDispatchAtMs: Long = 0L
+    private var lastSeekDispatchPosMs: Long = -1L
+    private var vlcIsSeekable: Boolean = true
     private var currentReport: MediaInspectionReport? = null
     private val diagLines = mutableListOf<String>()
     private val volumeBoostEngine = VolumeBoostEngine()
     private var initialBoostLoaded = false
+
+    private fun clearSeekGuard() {
+        isUserScrubbing = false
+        seekGuardTargetMs = 0L
+        seekGuardUntilMs = 0L
+        lastSeekDispatchAtMs = 0L
+        lastSeekDispatchPosMs = -1L
+    }
+
+    private fun cancelVlcRunnables() {
+        pendingVlcStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingVlcStartRunnable = null
+        vlcWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        vlcWatchdogRunnable = null
+    }
 
     private val vlcPreferredExtensions = setOf(
         "avi", "flv", "wmv", "rmvb", "vob", "asf", "mpg", "mpeg", "divx", "ts", "m2ts", "ogv"
@@ -128,9 +154,24 @@ class PlaybackController(
                 Player.STATE_BUFFERING -> _uiState.update { it.copy(isBuffering = true) }
                 Player.STATE_READY -> {
                     val p = getActiveExoPlayer()
+                    val now = System.currentTimeMillis()
+                    val reportedPos = p?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
+                    val acceptPos = SeekGestureMath.shouldAcceptEnginePositionTick(
+                        reportedPosMs = reportedPos,
+                        guardTargetMs = seekGuardTargetMs,
+                        guardUntilMs = seekGuardUntilMs,
+                        nowMs = now,
+                        isUserScrubbing = isUserScrubbing
+                    )
+                    if (acceptPos && seekGuardUntilMs > 0L) {
+                        seekGuardUntilMs = 0L
+                    }
                     _uiState.update {
                         it.copy(
                             isBuffering = false,
+                            positionMs = if (acceptPos) reportedPos else it.positionMs,
+                            bufferedPositionMs = p?.bufferedPosition?.coerceAtLeast(0L) ?: it.bufferedPositionMs,
+                            isSeekable = p?.isCurrentMediaItemSeekable ?: true,
                             durationMs = p?.duration?.coerceAtLeast(0L) ?: it.durationMs,
                             errorMessage = null
                         )
@@ -170,32 +211,30 @@ class PlaybackController(
         override fun onPlayerError(error: PlaybackException) {
             if (_uiState.value.activeEngine != PlaybackEngine.MEDIA3) return
             val item = _uiState.value.currentItem ?: return
-            val errDetail = buildString {
-                append("Media3 error: ${error.errorCodeName} (${error.errorCode})")
-                error.localizedMessage?.takeIf { it.isNotBlank() }?.let { append(" — $it") }
-                error.cause?.localizedMessage?.takeIf { it.isNotBlank() }?.let { append(" | cause: $it") }
-            }
+            val errDetail = PlaybackFallbackPolicy.describeMedia3Exception(
+                error = error,
+                hasPlayitMarker = currentReport?.hasPlayitSignature == true
+            )
             logDiag(errDetail)
 
             val pos = getActiveExoPlayer()?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
-            if (!manualEngineSelection && !triedVlcHw) {
-                _uiState.update {
-                    it.copy(
-                        statusNotice = "Media3 failed (${error.errorCodeName}) · switching to LibVLC…",
-                        errorMessage = null
-                    )
+            when (
+                val decision = PlaybackFallbackPolicy.decideAfterMedia3Error(
+                    manualSelection = manualEngineSelection,
+                    triedVlcHw = triedVlcHw,
+                    triedVlcSw = triedVlcSw,
+                    errorCodeName = error.errorCodeName,
+                    detailedError = errDetail
+                )
+            ) {
+                is FallbackDecision.SwitchEngine -> {
+                    logDiag(decision.logReason)
+                    _uiState.update { it.copy(statusNotice = decision.notice, errorMessage = null) }
+                    startItemWithEngine(item, decision.target, pos, forceSoftware = decision.forceSoftware)
                 }
-                startItemWithEngine(item, PlaybackEngine.LIBVLC, pos, forceSoftware = false)
-            } else if (!manualEngineSelection && !triedVlcSw) {
-                _uiState.update {
-                    it.copy(
-                        statusNotice = "Retrying with LibVLC software decoding…",
-                        errorMessage = null
-                    )
+                is FallbackDecision.ShowError -> {
+                    showFinalDiagnosticError(decision.message)
                 }
-                startItemWithEngine(item, PlaybackEngine.LIBVLC, pos, forceSoftware = true)
-            } else {
-                showFinalDiagnosticError(errDetail)
             }
         }
     }
@@ -256,12 +295,22 @@ class PlaybackController(
         if (localFallbackExoPlayer == null) {
             val renderersFactory = DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true)
-                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory()
+                .setConstantBitrateSeekingEnabled(true)
+                .setConstantBitrateSeekingAlwaysEnabled(true)
+                .setTsExtractorFlags(
+                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                        androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
+                        androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                )
+            val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(context, extractorsFactory)
             val audioAttributes = AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build()
             localFallbackExoPlayer = ExoPlayer.Builder(context, renderersFactory)
+                .setMediaSourceFactory(mediaSourceFactory)
                 .setAudioAttributes(audioAttributes, true)
                 .setHandleAudioBecomingNoisy(true)
                 .build()
@@ -295,17 +344,22 @@ class PlaybackController(
             "--audio-time-stretch",
             "--network-caching=1500",
             "--file-caching=1500",
-            "--no-metadata-network-access",
-            "--codec=all"
+            "--no-metadata-network-access"
         )
         val vlc = LibVLC(context, args)
         val mp = VlcMediaPlayer(vlc)
         mp.setEventListener { event ->
+            val eventGen = playbackGeneration
             mainHandler.post {
+                if (eventGen != playbackGeneration) return@post
                 if (_uiState.value.activeEngine != PlaybackEngine.LIBVLC) return@post
                 when (event.type) {
                     VlcMediaPlayer.Event.Playing -> {
                         applyCurrentVolumeBoost()
+                        val audioDelay = _uiState.value.audioDelayMs
+                        if (audioDelay != 0L) {
+                            runCatching { mp.setAudioDelay(audioDelay * 1000L) }
+                        }
                         val targetSeek = pendingVlcSeekMs
                         if (targetSeek > 0L) {
                             pendingVlcSeekMs = 0L
@@ -332,54 +386,115 @@ class PlaybackController(
                     VlcMediaPlayer.Event.Buffering -> {
                         _uiState.update { it.copy(isBuffering = event.buffering < 100f) }
                     }
+                    VlcMediaPlayer.Event.SeekableChanged -> {
+                        val seekable = runCatching { event.seekable }.getOrElse { mp.isSeekable }
+                        vlcIsSeekable = seekable
+                        _uiState.update { it.copy(isSeekable = seekable) }
+                    }
                     VlcMediaPlayer.Event.TimeChanged -> {
                         val len = mp.length.coerceAtLeast(0L)
                         val pos = event.timeChanged.coerceAtLeast(0L)
+                        val now = System.currentTimeMillis()
+                        val acceptPos = SeekGestureMath.shouldAcceptEnginePositionTick(
+                            reportedPosMs = pos,
+                            guardTargetMs = seekGuardTargetMs,
+                            guardUntilMs = seekGuardUntilMs,
+                            nowMs = now,
+                            isUserScrubbing = isUserScrubbing
+                        )
+                        if (acceptPos && seekGuardUntilMs > 0L) {
+                            seekGuardUntilMs = 0L
+                        }
                         _uiState.update {
                             it.copy(
-                                positionMs = pos,
+                                positionMs = if (acceptPos) pos else it.positionMs,
                                 durationMs = if (len > 0L) len else it.durationMs,
+                                isSeekable = runCatching { mp.isSeekable }.getOrDefault(vlcIsSeekable),
                                 activeSubtitleText = if (it.subtitlesEnabled) {
-                                    SubtitleParser.findActiveCue(externalCues, pos, currentSettings.subtitleStyle.delayMs)
+                                    SubtitleParser.findActiveCue(
+                                        externalCues,
+                                        if (acceptPos) pos else it.positionMs,
+                                        currentSettings.subtitleStyle.delayMs
+                                    )
                                 } else null
                             )
                         }
                     }
                     VlcMediaPlayer.Event.LengthChanged -> {
                         val len = event.lengthChanged.coerceAtLeast(0L)
-                        if (len > 0L) _uiState.update { it.copy(durationMs = len) }
+                        if (len > 0L) {
+                            _uiState.update {
+                                it.copy(
+                                    durationMs = len,
+                                    isSeekable = runCatching { mp.isSeekable }.getOrDefault(vlcIsSeekable)
+                                )
+                            }
+                        }
                     }
                     VlcMediaPlayer.Event.EndReached -> {
+                        val elapsedMs = System.currentTimeMillis() - vlcStartTimestampMs
+                        val state = _uiState.value
+                        val item = state.currentItem
+                        val likelyFailedEarly = item != null &&
+                            item.isVideo &&
+                            !state.isAudioOnlyMode &&
+                            !vlcHasVout &&
+                            elapsedMs < 900L &&
+                            (item.durationMs <= 0L || item.durationMs > 2_500L)
+                        if (likelyFailedEarly && item != null) {
+                            logDiag("LibVLC (${if (currentVlcUsingSw) "SW" else "HW"}) ended after ${elapsedMs}ms with no video output")
+                            when (
+                                val decision = PlaybackFallbackPolicy.decideAfterVlcError(
+                                    manualSelection = manualEngineSelection,
+                                    usingSoftware = currentVlcUsingSw,
+                                    triedVlcSw = triedVlcSw,
+                                    triedMedia3 = triedMedia3,
+                                    detailedError = "LibVLC (${if (currentVlcUsingSw) "SW" else "HW"}) stopped immediately without rendering video."
+                                )
+                            ) {
+                                is FallbackDecision.SwitchEngine -> {
+                                    logDiag(decision.logReason)
+                                    _uiState.update { it.copy(statusNotice = decision.notice, errorMessage = null) }
+                                    startItemWithEngine(item, decision.target, state.positionMs, forceSoftware = decision.forceSoftware)
+                                    return@post
+                                }
+                                is FallbackDecision.ShowError -> {
+                                    showFinalDiagnosticError(decision.message)
+                                    return@post
+                                }
+                            }
+                        }
                         _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
                         saveCurrentPosition(resetIfFinished = true)
                         playNext(autoAdvance = true)
                     }
                     VlcMediaPlayer.Event.EncounteredError -> {
+                        cancelVlcRunnables()
                         val pos = _uiState.value.positionMs
                         pendingVlcSeekMs = 0L
                         val item = _uiState.value.currentItem
                         val modeLabel = if (currentVlcUsingSw) "SW" else "HW"
-                        logDiag("LibVLC ($modeLabel) encountered playback error")
-                        if (item != null && !currentVlcUsingSw && !triedVlcSw) {
-                            _uiState.update {
-                                it.copy(
-                                    statusNotice = "Hardware decoder failed · retrying LibVLC software decoding…",
-                                    errorMessage = null
+                        val errMsg = "LibVLC ($modeLabel) failed to decode this file."
+                        logDiag(errMsg)
+                        if (item != null) {
+                            when (
+                                val decision = PlaybackFallbackPolicy.decideAfterVlcError(
+                                    manualSelection = manualEngineSelection,
+                                    usingSoftware = currentVlcUsingSw,
+                                    triedVlcSw = triedVlcSw,
+                                    triedMedia3 = triedMedia3,
+                                    detailedError = errMsg
                                 )
+                            ) {
+                                is FallbackDecision.SwitchEngine -> {
+                                    logDiag(decision.logReason)
+                                    _uiState.update { it.copy(statusNotice = decision.notice, errorMessage = null) }
+                                    startItemWithEngine(item, decision.target, pos, forceSoftware = decision.forceSoftware)
+                                }
+                                is FallbackDecision.ShowError -> showFinalDiagnosticError(decision.message)
                             }
-                            startItemWithEngine(item, PlaybackEngine.LIBVLC, pos, forceSoftware = true)
-                        } else if (item != null && !manualEngineSelection && !triedMedia3) {
-                            _uiState.update {
-                                it.copy(
-                                    statusNotice = "LibVLC failed · trying Media3 engine…",
-                                    errorMessage = null
-                                )
-                            }
-                            startItemWithEngine(item, PlaybackEngine.MEDIA3, pos, forceSoftware = false)
                         } else {
-                            showFinalDiagnosticError(
-                                "LibVLC ($modeLabel) failed to decode this file."
-                            )
+                            showFinalDiagnosticError(errMsg)
                         }
                     }
                     VlcMediaPlayer.Event.ESAdded,
@@ -388,8 +503,14 @@ class PlaybackController(
                         refreshVlcTracks()
                     }
                     VlcMediaPlayer.Event.Vout -> {
+                        if (event.voutCount > 0) {
+                            vlcHasVout = true
+                            vlcWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                            vlcWatchdogRunnable = null
+                        }
                         val videoTrack = mp.currentVideoTrack
                         if (videoTrack != null && videoTrack.width > 0 && videoTrack.height > 0) {
+                            vlcHasVout = true
                             _uiState.update {
                                 it.copy(videoWidth = videoTrack.width, videoHeight = videoTrack.height)
                             }
@@ -401,27 +522,41 @@ class PlaybackController(
         libVlc = vlc
         vlcPlayer = mp
         attachedVlcLayout?.let { layout ->
-            runCatching { mp.attachViews(layout, null, true, /* useTextureView = */ true) }
+            runCatching {
+                mp.detachViews()
+                mp.attachViews(layout, null, true, /* useTextureView = */ false)
+            }
         }
         return mp
     }
 
     fun attachVlcLayout(layout: VLCVideoLayout?) {
         if (attachedVlcLayout === layout) return
-        attachedVlcLayout?.let {
+        if (attachedVlcLayout != null) {
             runCatching { vlcPlayer?.detachViews() }
         }
         attachedVlcLayout = layout
         if (layout != null && _uiState.value.activeEngine == PlaybackEngine.LIBVLC) {
             runCatching {
-                getOrCreateVlcPlayer().attachViews(layout, null, true, /* useTextureView = */ true)
+                val mp = getOrCreateVlcPlayer()
+                mp.detachViews()
+                mp.attachViews(layout, null, true, /* useTextureView = */ false)
                 applyVlcAspectRatio(_uiState.value.aspectRatio)
             }
             // Start queued LibVLC playback as soon as VLCVideoLayout is mounted (fixes black/error race!)
             pendingVlcStart?.let { pending ->
                 pendingVlcStart = null
+                pendingVlcStartRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingVlcStartRunnable = null
                 launchVlcPlayback(pending.item, pending.startPosMs, pending.forceSoftware)
             }
+        }
+    }
+
+    fun detachVlcLayout(layout: VLCVideoLayout) {
+        if (attachedVlcLayout === layout) {
+            runCatching { vlcPlayer?.detachViews() }
+            attachedVlcLayout = null
         }
     }
 
@@ -435,6 +570,9 @@ class PlaybackController(
             val settings = settingsStore.settingsFlow.first()
             currentSettings = settings
             saveCurrentPosition()
+            playbackGeneration++
+            cancelVlcRunnables()
+            vlcHasVout = false
             triedMedia3 = false
             triedVlcHw = false
             triedVlcSw = false
@@ -576,9 +714,14 @@ class PlaybackController(
         startPosMs: Long,
         forceSoftware: Boolean = false
     ) {
+        clearSeekGuard()
+        vlcIsSeekable = true
         _uiState.update {
             it.copy(
                 activeEngine = engine,
+                positionMs = startPosMs.coerceAtLeast(0L),
+                bufferedPositionMs = 0L,
+                isSeekable = true,
                 activeDecoderLabel = when {
                     engine == PlaybackEngine.LIBVLC && forceSoftware -> "SW"
                     engine == PlaybackEngine.LIBVLC -> "HW"
@@ -590,23 +733,37 @@ class PlaybackController(
             )
         }
 
+        playbackGeneration++
+        cancelVlcRunnables()
+        vlcHasVout = false
+        val currentGen = playbackGeneration
+
         if (engine == PlaybackEngine.MEDIA3) {
             triedMedia3 = true
             pendingVlcStart = null
             pendingVlcSeekMs = 0L
             stopVlcInternal()
             val player = getActiveExoPlayer() ?: return
-            logDiag("Attempt: Media3 ExoPlayer (decoder fallback ON)")
+            // Clear stale track overrides left over from the previous video
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                .clearOverrides()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !_uiState.value.subtitlesEnabled)
+                .build()
+            logDiag("Attempt: Media3 ExoPlayer (decoder fallback ON, byte sniffer active)")
             val metadata = MediaMetadata.Builder()
                 .setTitle(item.title)
                 .setArtist(item.artist.ifBlank { item.folderName })
                 .setAlbumTitle(item.album)
                 .setArtworkUri(item.albumArtUri?.let { Uri.parse(it) })
                 .build()
+            val safeMime = PlaybackFallbackPolicy.resolveMedia3MimeTypeOverride(item.mimeType, item.uri.scheme)
             val mediaItem = MediaItem.Builder()
                 .setUri(item.uri)
                 .setMediaId(item.uriString)
-                .setMimeType(item.mimeType.takeIf { it.isNotBlank() && it != "video/*" && it != "audio/*" })
+                .setMimeType(safeMime)
                 .setMediaMetadata(metadata)
                 .build()
             player.setMediaItem(mediaItem, startPosMs.coerceAtLeast(0L))
@@ -623,13 +780,16 @@ class PlaybackController(
                 pendingVlcStart = PendingVlcStart(item, startPosMs, forceSoftware)
                 logDiag("Waiting for VLCVideoLayout surface before starting LibVLC (${if (forceSoftware) "SW" else "HW"})")
                 // Safety fallback: if layout doesn't attach in 800ms (e.g. floating/audio mode), start anyway
-                mainHandler.postDelayed({
+                val runnable = Runnable {
+                    if (currentGen != playbackGeneration) return@Runnable
                     val stillPending = pendingVlcStart
                     if (stillPending != null && stillPending.item.uriString == item.uriString) {
                         pendingVlcStart = null
                         launchVlcPlayback(stillPending.item, stillPending.startPosMs, stillPending.forceSoftware)
                     }
-                }, 800L)
+                }
+                pendingVlcStartRunnable = runnable
+                mainHandler.postDelayed(runnable, 800L)
             } else {
                 pendingVlcStart = null
                 launchVlcPlayback(item, startPosMs, forceSoftware)
@@ -638,12 +798,16 @@ class PlaybackController(
     }
 
     private fun launchVlcPlayback(item: MediaItemModel, startPosMs: Long, forceSoftware: Boolean) {
+        val currentGen = playbackGeneration
         pendingVlcSeekMs = startPosMs.coerceAtLeast(0L)
+        vlcStartTimestampMs = System.currentTimeMillis()
+        vlcHasVout = false
         val mp = getOrCreateVlcPlayer()
         val vlc = libVlc ?: return
         val modeName = if (forceSoftware) "SW" else "HW"
         logDiag("Attempt: LibVLC ($modeName)")
         try {
+            runCatching { mp.stop() }
             runCatching { currentVlcPfd?.close() }
             currentVlcPfd = null
 
@@ -660,9 +824,15 @@ class PlaybackController(
                         throw SecurityException("Permission denied opening video URI (${sec.localizedMessage ?: "no read access"}). Re-open it from the file picker.")
                     }
                     if (pfd != null) {
-                        currentVlcPfd = pfd
-                        logDiag("LibVLC source: content:// ParcelFileDescriptor")
-                        Media(vlc, pfd.fileDescriptor)
+                        if (pfd.statSize >= 0L) {
+                            currentVlcPfd = pfd
+                            logDiag("LibVLC source: content:// ParcelFileDescriptor (${pfd.statSize} bytes)")
+                            Media(vlc, pfd.fileDescriptor)
+                        } else {
+                            runCatching { pfd.close() }
+                            logDiag("LibVLC source: content:// URI direct (unknown statSize)")
+                            Media(vlc, item.uri)
+                        }
                     } else {
                         logDiag("LibVLC source: content:// URI direct")
                         Media(vlc, item.uri)
@@ -674,22 +844,28 @@ class PlaybackController(
                 }
             }
 
-            if (forceSoftware || currentSettings.decoderMode == DecoderMode.SOFTWARE) {
+            if (forceSoftware) {
+                media.setHWDecoderEnabled(false, false)
+                media.addOption(":avcodec-hw=none")
+                media.addOption(":no-mediacodec-dr")
+                currentVlcUsingSw = true
+            } else if (currentSettings.decoderMode == DecoderMode.SOFTWARE) {
                 media.setHWDecoderEnabled(false, false)
                 media.addOption(":avcodec-hw=none")
                 currentVlcUsingSw = true
             } else if (currentSettings.decoderMode == DecoderMode.HARDWARE) {
                 media.setHWDecoderEnabled(true, true)
-                media.addOption(":avcodec-hw=any")
                 currentVlcUsingSw = false
             } else {
                 media.setHWDecoderEnabled(true, false)
-                media.addOption(":avcodec-hw=any")
                 currentVlcUsingSw = false
             }
 
             attachedVlcLayout?.let { layout ->
-                runCatching { mp.attachViews(layout, null, true, /* useTextureView = */ true) }
+                runCatching {
+                    mp.detachViews()
+                    mp.attachViews(layout, null, true, /* useTextureView = */ false)
+                }
             }
             mp.media = media
             media.release()
@@ -697,6 +873,26 @@ class PlaybackController(
             mp.play()
             applyCurrentVolumeBoost()
             applyVlcAspectRatio(_uiState.value.aspectRatio)
+
+            // Black-screen HW decoder watchdog: if no Vout arrives within 3.5s on a video, retry SW
+            if (!forceSoftware && item.isVideo && !_uiState.value.isAudioOnlyMode && !triedVlcSw) {
+                val watchdog = Runnable {
+                    if (currentGen != playbackGeneration) return@Runnable
+                    val state = _uiState.value
+                    if (state.activeEngine == PlaybackEngine.LIBVLC && !currentVlcUsingSw && !vlcHasVout && state.videoWidth == 0) {
+                        logDiag("LibVLC (HW) produced no video output after 3.5s -> retrying LibVLC (SW)")
+                        _uiState.update {
+                            it.copy(
+                                statusNotice = "Hardware decoder showed no video · retrying software decoding…",
+                                errorMessage = null
+                            )
+                        }
+                        startItemWithEngine(item, PlaybackEngine.LIBVLC, state.positionMs, forceSoftware = true)
+                    }
+                }
+                vlcWatchdogRunnable = watchdog
+                mainHandler.postDelayed(watchdog, 3_500L)
+            }
         } catch (err: Throwable) {
             pendingVlcSeekMs = 0L
             val msg = err.localizedMessage ?: err.javaClass.simpleName
@@ -713,8 +909,16 @@ class PlaybackController(
 
     private fun showFinalDiagnosticError(engineError: String) {
         val report = currentReport
+        val triedSummary = buildList {
+            if (triedMedia3) add("Media3")
+            if (triedVlcHw) add("LibVLC HW")
+            if (triedVlcSw) add("LibVLC SW")
+        }.joinToString(" → ")
         val message = buildString {
             append(engineError)
+            if (triedSummary.isNotBlank()) {
+                append("\nEngines tried: $triedSummary")
+            }
             if (report != null) {
                 append("\n")
                 append(report.detectedContainer)
@@ -779,7 +983,12 @@ class PlaybackController(
 
     fun switchEngine(targetEngine: PlaybackEngine, forceSoftware: Boolean = false) {
         val item = _uiState.value.currentItem ?: return
-        val pos = _uiState.value.positionMs
+        val pos = if (seekGuardUntilMs > System.currentTimeMillis() && seekGuardTargetMs > 0L) {
+            seekGuardTargetMs
+        } else {
+            _uiState.value.positionMs
+        }
+        clearSeekGuard()
         manualEngineSelection = true
         val label = when {
             targetEngine == PlaybackEngine.LIBVLC && forceSoftware -> "LibVLC (SW)"
@@ -798,6 +1007,14 @@ class PlaybackController(
 
     fun dismissWrapperWarning() {
         _uiState.update { it.copy(isProprietaryWrapperWarning = false) }
+    }
+
+    fun beginScrubbing() {
+        isUserScrubbing = true
+    }
+
+    fun cancelScrubbing() {
+        isUserScrubbing = false
     }
 
     fun togglePlayPause() {
@@ -839,26 +1056,94 @@ class PlaybackController(
         }
     }
 
-    fun seekTo(positionMs: Long) {
-        val target = positionMs.coerceIn(0L, _uiState.value.durationMs.coerceAtLeast(positionMs))
-        if (_uiState.value.activeEngine == PlaybackEngine.MEDIA3) {
-            getActiveExoPlayer()?.seekTo(target)
+    fun seekTo(positionMs: Long): Boolean {
+        isUserScrubbing = false
+        val state = _uiState.value
+        val activeEngine = state.activeEngine
+        val now = System.currentTimeMillis()
+
+        val engineSeekable = if (activeEngine == PlaybackEngine.MEDIA3) {
+            val p = getActiveExoPlayer()
+            if (p != null) {
+                if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) false
+                else p.isCurrentMediaItemSeekable
+            } else false
         } else {
-            pendingVlcSeekMs = 0L
-            vlcPlayer?.time = target
+            val mp = vlcPlayer
+            if (mp != null) runCatching { mp.isSeekable }.getOrDefault(vlcIsSeekable) else false
         }
+
+        val target = SeekGestureMath.clampSeekTarget(
+            targetMs = positionMs,
+            durationMs = state.durationMs,
+            isSeekable = engineSeekable
+        )
+        if (target == null) {
+            _uiState.update {
+                it.copy(
+                    isSeekable = false,
+                    statusNotice = "Seeking is not supported for this media format or stream."
+                )
+            }
+            return false
+        }
+
+        // Coalesce duplicate rapid seek commands targeting nearly the same timestamp.
+        if (lastSeekDispatchPosMs >= 0L &&
+            now - lastSeekDispatchAtMs < 40L &&
+            kotlin.math.abs(target - lastSeekDispatchPosMs) < 120L
+        ) {
+            return true
+        }
+        lastSeekDispatchAtMs = now
+        lastSeekDispatchPosMs = target
+        seekGuardTargetMs = target
+        seekGuardUntilMs = now + 950L
+
+        if (activeEngine == PlaybackEngine.MEDIA3) {
+            val player = getActiveExoPlayer() ?: return false
+            player.seekTo(target)
+        } else {
+            val mp = vlcPlayer ?: return false
+            pendingVlcSeekMs = 0L
+            val sought = runCatching {
+                mp.time = target
+                val len = mp.length.coerceAtLeast(state.durationMs)
+                if (len > 0L && kotlin.math.abs(mp.time - target) > 2_000L) {
+                    mp.position = (target.toFloat() / len.toFloat()).coerceIn(0f, 0.998f)
+                }
+                true
+            }.getOrDefault(false)
+            if (!sought) {
+                seekGuardUntilMs = 0L
+                _uiState.update { it.copy(statusNotice = "Unable to seek in this video format.") }
+                return false
+            }
+        }
+
         _uiState.update {
             it.copy(
                 positionMs = target,
+                isSeekable = true,
                 activeSubtitleText = if (it.subtitlesEnabled) {
                     SubtitleParser.findActiveCue(externalCues, target, currentSettings.subtitleStyle.delayMs)
                 } else null
             )
         }
+        return true
     }
 
-    fun seekBy(deltaMs: Long) {
-        seekTo(_uiState.value.positionMs + deltaMs)
+    fun seekBy(deltaMs: Long): Boolean {
+        val base = if (seekGuardUntilMs > System.currentTimeMillis() && seekGuardTargetMs >= 0L) {
+            seekGuardTargetMs
+        } else {
+            _uiState.value.positionMs
+        }
+        return seekTo(base + deltaMs)
+    }
+
+    fun updateSettings(action: suspend (SettingsDataStore) -> Unit) {
+        scope.launch { action(settingsStore) }
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -1272,8 +1557,13 @@ class PlaybackController(
 
     fun stopPlayback() {
         saveCurrentPosition()
+        playbackGeneration++
+        cancelVlcRunnables()
+        vlcHasVout = false
         pendingVlcSeekMs = 0L
         pendingVlcStart = null
+        clearSeekGuard()
+        vlcIsSeekable = true
         stopExoInternal(releaseLocal = true)
         stopVlcInternal()
         sleepTimerJob?.cancel()
@@ -1414,34 +1704,23 @@ class PlaybackController(
             )
         }
 
-        // Auto-fallback to LibVLC if Media3 cannot decode video OR audio tracks!
-        if (item != null && item.isVideo && !state.isAudioOnlyMode && !manualEngineSelection && !triedVlcHw) {
-            when {
-                hasVideoGroups && !anyVideoSupported -> {
-                    val pos = player.currentPosition.coerceAtLeast(0L)
-                    logDiag("Media3 reports all video tracks unsupported -> switching to LibVLC")
-                    _uiState.update {
-                        it.copy(
-                            statusNotice = "Unsupported video codec in Media3 · switching to LibVLC…",
-                            errorMessage = null
-                        )
-                    }
-                    startItemWithEngine(item, PlaybackEngine.LIBVLC, pos, forceSoftware = false)
-                    return
-                }
-                hasAudioGroups && !anyAudioSupported -> {
-                    val pos = player.currentPosition.coerceAtLeast(0L)
-                    logDiag("Media3 reports all audio tracks unsupported -> switching to LibVLC")
-                    _uiState.update {
-                        it.copy(
-                            statusNotice = "Unsupported audio codec in Media3 · switching to LibVLC…",
-                            errorMessage = null
-                        )
-                    }
-                    startItemWithEngine(item, PlaybackEngine.LIBVLC, pos, forceSoftware = false)
-                    return
-                }
-            }
+        // Auto-fallback to LibVLC if Media3 cannot decode video OR audio tracks, OR missed video track!
+        val trackFallback = PlaybackFallbackPolicy.decideAfterMedia3Tracks(
+            isVideoItem = item != null && item.isVideo,
+            isAudioOnlyMode = state.isAudioOnlyMode,
+            manualSelection = manualEngineSelection,
+            triedVlcHw = triedVlcHw,
+            hasVideoGroups = hasVideoGroups,
+            anyVideoSupported = anyVideoSupported,
+            hasAudioGroups = hasAudioGroups,
+            anyAudioSupported = anyAudioSupported
+        )
+        if (item != null && trackFallback != null) {
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            logDiag(trackFallback.logReason)
+            _uiState.update { it.copy(statusNotice = trackFallback.notice, errorMessage = null) }
+            startItemWithEngine(item, trackFallback.target, pos, forceSoftware = trackFallback.forceSoftware)
+            return
         }
 
         // Auto-switch once to a strictly higher-resolution supported video track
@@ -1553,12 +1832,32 @@ class PlaybackController(
                     if (p != null) {
                         val pos = p.currentPosition.coerceAtLeast(0L)
                         val dur = p.duration.coerceAtLeast(0L)
+                        val buffered = p.bufferedPosition.coerceAtLeast(0L)
+                        val seekable = if (p.playbackState == Player.STATE_IDLE || p.mediaItemCount == 0) {
+                            state.isSeekable
+                        } else {
+                            p.isCurrentMediaItemSeekable
+                        }
+                        val now = System.currentTimeMillis()
+                        val acceptPos = SeekGestureMath.shouldAcceptEnginePositionTick(
+                            reportedPosMs = pos,
+                            guardTargetMs = seekGuardTargetMs,
+                            guardUntilMs = seekGuardUntilMs,
+                            nowMs = now,
+                            isUserScrubbing = isUserScrubbing
+                        )
+                        if (acceptPos && seekGuardUntilMs > 0L) {
+                            seekGuardUntilMs = 0L
+                        }
+                        val displayPos = if (acceptPos) pos else state.positionMs
                         val cue = if (state.subtitlesEnabled) {
-                            SubtitleParser.findActiveCue(externalCues, pos, currentSettings.subtitleStyle.delayMs)
+                            SubtitleParser.findActiveCue(externalCues, displayPos, currentSettings.subtitleStyle.delayMs)
                         } else null
                         _uiState.update {
                             it.copy(
-                                positionMs = pos,
+                                positionMs = displayPos,
+                                bufferedPositionMs = buffered,
+                                isSeekable = seekable,
                                 durationMs = if (dur > 0L) dur else it.durationMs,
                                 activeSubtitleText = cue
                             )
@@ -1566,7 +1865,7 @@ class PlaybackController(
                     }
                 }
                 val now = System.currentTimeMillis()
-                if (state.isPlaying && state.currentItem != null && now - lastSaveTimeMs > 5_000L) {
+                if (state.isPlaying && !isUserScrubbing && state.currentItem != null && now - lastSaveTimeMs > 5_000L) {
                     lastSaveTimeMs = now
                     saveCurrentPosition()
                 }
@@ -1586,6 +1885,8 @@ class PlaybackController(
 
     fun releaseAll() {
         saveCurrentPosition()
+        playbackGeneration++
+        cancelVlcRunnables()
         tickerJob?.cancel()
         sleepTimerJob?.cancel()
         volumeBoostEngine.releaseAudioEffects()

@@ -1,12 +1,15 @@
 package com.example.security
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
@@ -98,7 +101,9 @@ class VaultRepository(
     ): VaultImportResult = withContext(Dispatchers.IO) {
         val imported = mutableListOf<VaultEntry>()
         val failed = mutableListOf<String>()
+        val skippedDuplicates = mutableListOf<String>()
         val deletableOriginals = mutableListOf<String>()
+        val unresolvedOriginals = mutableListOf<String>()
         val key = keyProvider()
         val total = uris.size
 
@@ -150,6 +155,20 @@ class VaultRepository(
                     throw IOException("Selected file is empty.")
                 }
 
+                // Duplicate detection: skip silently-duplicated files already verified in vault
+                val alreadyExists = mutex.withLock {
+                    readIndexInternal().any {
+                        it.type == type &&
+                            it.originalSha256.isNotBlank() &&
+                            it.originalSha256 == encryptSummary.sha256Hex
+                    }
+                }
+                if (alreadyExists) {
+                    runCatching { tmpFile.delete() }
+                    skippedDuplicates.add(safeName)
+                    return@forEachIndexed
+                }
+
                 // Step 2: Verify full authenticated integrity BEFORE finalizing
                 onProgress(
                     VaultImportProgress(
@@ -160,13 +179,34 @@ class VaultRepository(
                         statusLabel = "Verifying encrypted integrity…"
                     )
                 )
+                val photoBuffer = if (type == VaultMediaType.PHOTO && encryptSummary.plaintextBytes <= MAX_IN_MEMORY_VERIFY_BYTES) {
+                    ByteArrayOutputStream(encryptSummary.plaintextBytes.coerceIn(1024L, MAX_IN_MEMORY_VERIFY_BYTES).toInt())
+                } else {
+                    null
+                }
                 val verifySummary = FileInputStream(tmpFile).use { encIn ->
-                    SecurityCrypto.decryptStream(input = encIn, output = null, key = key)
+                    SecurityCrypto.decryptStream(input = encIn, output = photoBuffer, key = key)
                 }
                 if (verifySummary.plaintextBytes != encryptSummary.plaintextBytes ||
                     verifySummary.sha256Hex != encryptSummary.sha256Hex
                 ) {
                     throw IOException("Verification checksum mismatch after encryption.")
+                }
+
+                var durationMs = 0L
+                var width = 0
+                var height = 0
+
+                // Verify encrypted photo bytes decode into a real image before offering removal of original
+                if (type == VaultMediaType.PHOTO && photoBuffer != null) {
+                    val plainBytes = photoBuffer.toByteArray()
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        throw IOException("Decrypted photo could not be decoded — keeping original safe.")
+                    }
+                    width = bounds.outWidth
+                    height = bounds.outHeight
                 }
 
                 // Atomic finalize
@@ -175,9 +215,6 @@ class VaultRepository(
                     tmpFile.delete()
                 }
 
-                var durationMs = 0L
-                var width = 0
-                var height = 0
                 if (type == VaultMediaType.VIDEO) {
                     runCatching {
                         val retriever = MediaMetadataRetriever()
@@ -192,6 +229,14 @@ class VaultRepository(
                     }
                 }
 
+                // Resolve Photo Picker / document URIs to canonical MediaStore URIs so createDeleteRequest works on Android 11–16
+                val resolvedDeleteUri = resolveDeletableMediaStoreUri(
+                    uri = uri,
+                    type = type,
+                    displayName = meta.displayName,
+                    sizeBytes = encryptSummary.plaintextBytes
+                )
+
                 val entry = VaultEntry(
                     id = id,
                     type = type,
@@ -205,7 +250,7 @@ class VaultRepository(
                     durationMs = durationMs,
                     width = width,
                     height = height,
-                    originalUriString = uri.toString(),
+                    originalUriString = (resolvedDeleteUri ?: uri).toString(),
                     verifiedAtImport = true
                 )
                 mutex.withLock {
@@ -214,8 +259,11 @@ class VaultRepository(
                     _entries.value = updated
                 }
                 imported.add(entry)
-                if (uri.scheme.equals("content", ignoreCase = true)) {
-                    deletableOriginals.add(uri.toString())
+                if (resolvedDeleteUri != null) {
+                    val s = resolvedDeleteUri.toString()
+                    if (s !in deletableOriginals) deletableOriginals.add(s)
+                } else {
+                    unresolvedOriginals.add(safeName)
                 }
             } catch (_: Throwable) {
                 runCatching { tmpFile.delete() }
@@ -233,7 +281,89 @@ class VaultRepository(
                 statusLabel = "Done"
             )
         )
-        VaultImportResult(imported, failed, deletableOriginals)
+        VaultImportResult(
+            imported = imported,
+            failedNames = failed,
+            originalUrisReadyToDelete = deletableOriginals,
+            skippedDuplicates = skippedDuplicates,
+            unresolvedOriginals = unresolvedOriginals
+        )
+    }
+
+    /**
+     * Resolves Android Photo Picker (`content://media/picker/...`) or document URIs into canonical
+     * `MediaStore.Images.Media` / `MediaStore.Video.Media` URIs accepted by `MediaStore.createDeleteRequest`.
+     * Returns null when the source cannot be safely mapped (e.g., cloud-only photos).
+     */
+    fun resolveDeletableMediaStoreUri(
+        uri: Uri,
+        type: VaultMediaType,
+        displayName: String = "",
+        sizeBytes: Long = -1L
+    ): Uri? {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return null
+        if (isCanonicalMediaStoreUri(uri)) return uri
+
+        val collection = if (type == VaultMediaType.PHOTO) {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+
+        // 1. Official Android 10+ resolver for Photo Picker & provider URIs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mapped = runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
+            if (mapped != null && isCanonicalMediaStoreUri(mapped)) return mapped
+        }
+
+        // 2. DocumentsContract media document URI (`image:123` / `video:123`)
+        if (DocumentsContract.isDocumentUri(context, uri) &&
+            uri.authority == "com.android.providers.media.documents"
+        ) {
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull().orEmpty()
+            val parts = docId.split(":")
+            if (parts.size == 2) {
+                val id = parts[1].toLongOrNull()
+                if (id != null) {
+                    val expectedType = if (type == VaultMediaType.PHOTO) "image" else "video"
+                    if (parts[0].equals(expectedType, ignoreCase = true)) {
+                        return ContentUris.withAppendedId(collection, id)
+                    }
+                }
+            }
+        }
+
+        // 3. Unique (DISPLAY_NAME, SIZE) match fallback (only accepts an unambiguous single match)
+        if (displayName.isNotBlank() && sizeBytes > 0L) {
+            runCatching {
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.SIZE} = ?",
+                    arrayOf(displayName, sizeBytes.toString()),
+                    null
+                )?.use { cursor ->
+                    if (cursor.count == 1 && cursor.moveToFirst()) {
+                        val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                        if (idIdx >= 0) {
+                            return ContentUris.withAppendedId(collection, cursor.getLong(idIdx))
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isCanonicalMediaStoreUri(uri: Uri): Boolean {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return false
+        if (uri.authority != MediaStore.AUTHORITY) return false
+        val path = uri.path ?: return false
+        if (path.contains("/picker/", ignoreCase = true)) return false
+        val hasValidBucket = path.contains("/images/media/", ignoreCase = true) ||
+            path.contains("/video/media/", ignoreCase = true)
+        val hasNumericId = uri.lastPathSegment?.toLongOrNull() != null
+        return hasValidBucket && hasNumericId
     }
 
     /**
@@ -343,7 +473,7 @@ class VaultRepository(
                     if (entry.type == VaultMediaType.PHOTO) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
                 ) ?: context.filesDir
                 val dir = File(baseDir, "WAQAS RESTORED").apply { mkdirs() }
-                val target = File(dir, cleanName)
+                val target = resolveUniqueFile(dir, cleanName)
                 val summary = FileInputStream(encFile).use { encIn ->
                     FileOutputStream(target).use { out ->
                         SecurityCrypto.decryptStream(encIn, out, key)
@@ -495,6 +625,25 @@ class VaultRepository(
     private fun ensureExtension(name: String, ext: String): String {
         if (ext.isBlank()) return name
         return if (name.endsWith(".$ext", ignoreCase = true)) name else "$name.$ext"
+    }
+
+    private fun resolveUniqueFile(dir: File, fileName: String): File {
+        val candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dot = fileName.lastIndexOf('.')
+        val base = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var index = 1
+        while (index < 10_000) {
+            val next = File(dir, "${base}_$index$ext")
+            if (!next.exists()) return next
+            index++
+        }
+        return File(dir, "${base}_${System.currentTimeMillis()}$ext")
+    }
+
+    companion object {
+        private const val MAX_IN_MEMORY_VERIFY_BYTES = 64L * 1024L * 1024L
     }
 
     /**

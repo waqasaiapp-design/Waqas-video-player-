@@ -1,11 +1,12 @@
 package com.example.downloader
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.data.db.AppDao
-import com.example.data.db.DownloadEntity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -15,213 +16,235 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class DownloaderUiState(
-    val selectedTab: DownloaderTab = DownloaderTab.HOME,
+    val activeTab: DownloaderTab = DownloaderTab.HOME,
     val urlInput: String = "",
-    val isInspecting: Boolean = false,
+    val selectedPlatformHint: DownloadPlatform? = null,
+    val preferPhotoMode: Boolean = false,
+    val detectedPlatform: DownloadPlatform = DownloadPlatform.OTHER,
+    val isCheckingLink: Boolean = false,
     val inspectionResult: LinkInspectionResult? = null,
-    val selectedFormatId: String? = null,
-    val customFileName: String = "",
-    val selectedSaveLocation: DownloadSaveLocation = DownloadSaveLocation.MOVIES,
-    val settings: DownloadSettings = DownloadSettings(),
-    val pendingDelete: DownloadEntity? = null,
-    val toastMessage: String? = null
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
 )
 
 class DownloaderViewModel(
-    private val app: Application,
-    private val dao: AppDao,
-    private val onLibraryRefreshNeeded: () -> Unit
-) : ViewModel() {
+    application: Application,
+    private val engine: MediaDownloadEngine,
+    private val preferences: DownloaderPreferences
+) : AndroidViewModel(application) {
 
-    val engine = VideoDownloadEngine(app, dao, onLibraryRefreshNeeded)
+    private val appContext = application.applicationContext
 
     private val _uiState = MutableStateFlow(DownloaderUiState())
     val uiState: StateFlow<DownloaderUiState> = _uiState.asStateFlow()
 
-    val downloads: StateFlow<List<DownloadEntity>> = dao.observeDownloads()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val downloads: StateFlow<List<DownloadRecord>> = engine.downloadsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val storageStatus: StateFlow<StorageStatus> = engine.storageStatus
-
-    init {
-        engine.onDownloadCompleted = { completed ->
-            val folder = if (completed.saveLocation == DownloadSaveLocation.MOVIES.name) {
-                "Movies/WAQAS VIDEO DOWNLOADS"
-            } else {
-                "Downloads/WAQAS VIDEO DOWNLOADS"
-            }
-            showToast("Saved to $folder: ${completed.fileName}")
-        }
-        viewModelScope.launch {
-            downloads.collect { list ->
-                engine.syncQueue(list)
-            }
-        }
-    }
-
-    fun handleSharedText(rawSharedText: String) {
-        val extracted = LinkInspector.extractNormalizedUrl(rawSharedText)
-        if (extracted.isBlank()) return
-        _uiState.update {
-            it.copy(
-                selectedTab = DownloaderTab.HOME,
-                urlInput = extracted,
-                inspectionResult = null
-            )
-        }
-        analyzeUrl()
-    }
+    val settings: StateFlow<DownloaderSettings> = preferences.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DownloaderSettings())
 
     fun selectTab(tab: DownloaderTab) {
-        engine.refreshStorage()
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update { it.copy(activeTab = tab) }
     }
 
-    fun updateUrlInput(url: String) {
+    fun selectPlatformCard(platform: DownloadPlatform) {
+        val isPhoto = platform == DownloadPlatform.INSTAGRAM_PHOTO
         _uiState.update {
             it.copy(
-                urlInput = url,
-                inspectionResult = if (url.isBlank()) null else it.inspectionResult
+                selectedPlatformHint = platform,
+                preferPhotoMode = isPhoto,
+                detectedPlatform = if (it.urlInput.isBlank()) platform else LinkAnalyzer.detectPlatform(
+                    LinkAnalyzer.normalizeUrl(it.urlInput) ?: it.urlInput,
+                    isPhoto
+                ),
+                inspectionResult = null,
+                errorMessage = null
             )
         }
     }
 
-    fun updateCustomFileName(name: String) {
-        _uiState.update { it.copy(customFileName = name) }
-    }
-
-    fun selectSaveLocation(loc: DownloadSaveLocation) {
-        _uiState.update { it.copy(selectedSaveLocation = loc) }
-    }
-
-    fun selectFormat(id: String) {
-        _uiState.update { state ->
-            val downloadable = state.inspectionResult as? LinkInspectionResult.Downloadable
-            val picked = downloadable?.options?.firstOrNull { it.id == id }
-            val updatedName = if (picked != null && state.customFileName.isNotBlank()) {
-                val base = state.customFileName.substringBeforeLast('.')
-                "$base.${picked.formatLabel.lowercase()}"
-            } else {
-                state.customFileName
-            }
-            state.copy(selectedFormatId = id, customFileName = updatedName)
+    fun updateUrlInput(raw: String, autoOpenHome: Boolean = false) {
+        val normalized = LinkAnalyzer.normalizeUrl(raw)
+        val isPhoto = _uiState.value.preferPhotoMode
+        val detected = if (normalized != null) {
+            LinkAnalyzer.detectPlatform(normalized, isPhoto)
+        } else if (raw.isBlank()) {
+            _uiState.value.selectedPlatformHint ?: DownloadPlatform.OTHER
+        } else {
+            DownloadPlatform.OTHER
+        }
+        _uiState.update {
+            it.copy(
+                activeTab = if (autoOpenHome) DownloaderTab.HOME else it.activeTab,
+                urlInput = raw,
+                detectedPlatform = detected,
+                inspectionResult = null,
+                errorMessage = null
+            )
         }
     }
 
-    fun analyzeUrl() {
-        val url = _uiState.value.urlInput.trim()
-        if (url.isBlank()) {
-            showToast("Paste a video or audio link first")
+    fun clearInput() {
+        _uiState.update {
+            it.copy(
+                urlInput = "",
+                detectedPlatform = DownloadPlatform.OTHER,
+                selectedPlatformHint = null,
+                preferPhotoMode = false,
+                inspectionResult = null,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun checkLink() {
+        val raw = _uiState.value.urlInput.trim()
+        if (raw.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Please paste a video or photo link first.") }
             return
         }
-        _uiState.update { it.copy(isInspecting = true, inspectionResult = null) }
+        val photoMode = _uiState.value.preferPhotoMode
         viewModelScope.launch {
-            val result = LinkInspector.inspectUrl(url)
-            _uiState.update { state ->
-                when (result) {
-                    is LinkInspectionResult.Downloadable -> state.copy(
-                        isInspecting = false,
-                        inspectionResult = result,
-                        selectedFormatId = result.options.firstOrNull()?.id,
-                        customFileName = result.suggestedFileName
-                    )
-                    else -> state.copy(
-                        isInspecting = false,
-                        inspectionResult = result
-                    )
-                }
+            _uiState.update {
+                it.copy(isCheckingLink = true, inspectionResult = null, errorMessage = null, statusMessage = null)
             }
-        }
-    }
-
-    fun startSelectedDownload() {
-        val state = _uiState.value
-        val result = state.inspectionResult as? LinkInspectionResult.Downloadable ?: return
-        val option = result.options.firstOrNull { it.id == state.selectedFormatId }
-            ?: result.options.firstOrNull()
-            ?: return
-        val fileName = state.customFileName.ifBlank { result.suggestedFileName }
-        engine.maxConcurrent = state.settings.maxConcurrentDownloads
-        engine.autoScanToLibrary = state.settings.autoScanToLibrary
-        engine.enqueue(
-            option = option,
-            platform = result.platform,
-            originalPageUrl = result.originalUrl,
-            fileName = fileName,
-            saveLocation = state.selectedSaveLocation
-        ).onSuccess {
+            val result = LinkAnalyzer.inspectLink(rawInput = raw, preferPhotoMode = photoMode)
             _uiState.update {
                 it.copy(
-                    inspectionResult = null,
-                    urlInput = "",
-                    customFileName = "",
-                    selectedTab = DownloaderTab.ACTIVE,
-                    toastMessage = "Queued for download: $fileName"
+                    isCheckingLink = false,
+                    detectedPlatform = result.platform,
+                    inspectionResult = result,
+                    errorMessage = if (!result.canDownloadDirectly) result.message else null
                 )
             }
-        }.onFailure { err ->
-            showToast(err.localizedMessage ?: "Cannot start download")
         }
     }
 
-    fun dismissInspection() {
-        _uiState.update { it.copy(inspectionResult = null) }
-    }
-
-    fun pauseDownload(id: String) = engine.pause(id)
-    fun resumeDownload(id: String) = engine.resume(id)
-    fun retryDownload(id: String) = engine.retry(id)
-    fun cancelDownload(id: String) = engine.cancel(id)
-
-    fun requestDelete(entity: DownloadEntity) {
-        _uiState.update { it.copy(pendingDelete = entity) }
-    }
-
-    fun dismissDelete() {
-        _uiState.update { it.copy(pendingDelete = null) }
-    }
-
-    fun confirmDelete(deleteFileToo: Boolean) {
-        val target = _uiState.value.pendingDelete ?: return
-        _uiState.update { it.copy(pendingDelete = null) }
-        engine.deleteRecordAndFile(target, deleteFileToo)
-        showToast(if (deleteFileToo) "Download and file deleted" else "Removed from history")
-    }
-
-    fun clearFinishedHistory() {
+    fun startDownloadFromPreview() {
+        val preview = _uiState.value.inspectionResult
+        if (preview == null) {
+            _uiState.update { it.copy(errorMessage = "Tap Check Link first to verify this URL.") }
+            return
+        }
+        if (!preview.canDownloadDirectly) {
+            _uiState.update { it.copy(errorMessage = preview.message) }
+            return
+        }
         viewModelScope.launch {
-            dao.clearFinishedDownloads()
-            showToast("Finished history cleared")
+            engine.enqueueDownload(preview, startImmediately = true)
+                .onSuccess { record ->
+                    DownloadCenterService.startIfNeeded(appContext)
+                    _uiState.update {
+                        it.copy(
+                            activeTab = DownloaderTab.ACTIVE,
+                            statusMessage = "Started downloading ${record.fileName}",
+                            errorMessage = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = err.message ?: "Unable to start download.") }
+                }
         }
     }
 
-    fun updateSettings(settings: DownloadSettings) {
-        engine.maxConcurrent = settings.maxConcurrentDownloads
-        engine.autoScanToLibrary = settings.autoScanToLibrary
-        _uiState.update {
-            it.copy(
-                settings = settings,
-                selectedSaveLocation = settings.defaultLocation
-            )
+    fun pauseDownload(id: String) {
+        engine.pauseDownload(id)
+        _uiState.update { it.copy(statusMessage = "Pausing download…") }
+    }
+
+    fun resumeDownload(id: String) {
+        viewModelScope.launch {
+            engine.resumeDownload(id)
+                .onSuccess {
+                    DownloadCenterService.startIfNeeded(appContext)
+                    _uiState.update { it.copy(statusMessage = "Resuming download…") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = err.message ?: "Unable to resume.") }
+                }
         }
     }
 
-    fun showToast(msg: String) {
-        _uiState.update { it.copy(toastMessage = msg) }
+    fun cancelDownload(id: String) {
+        engine.cancelDownload(id)
+        _uiState.update { it.copy(statusMessage = "Download cancelled.") }
     }
 
-    fun clearToast() {
-        _uiState.update { it.copy(toastMessage = null) }
+    fun retryDownload(id: String) {
+        viewModelScope.launch {
+            engine.retryDownload(id)
+                .onSuccess {
+                    DownloadCenterService.startIfNeeded(appContext)
+                    _uiState.update { it.copy(statusMessage = "Retrying download…") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = err.message ?: "Retry failed.") }
+                }
+        }
+    }
+
+    fun deleteDownload(id: String, deleteFile: Boolean = true) {
+        viewModelScope.launch {
+            engine.deleteDownload(id, deleteFile)
+            _uiState.update {
+                it.copy(statusMessage = if (deleteFile) "Removed record and file." else "Removed from history.")
+            }
+        }
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch {
+            engine.clearFinishedHistory()
+            _uiState.update { it.copy(statusMessage = "Download history cleared.") }
+        }
+    }
+
+    fun openOfficialAppOrBrowser(url: String, packageName: String?) {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        if (!packageName.isNullOrBlank()) {
+            val appIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { appContext.startActivity(appIntent); true }.getOrDefault(false)) return
+        }
+        val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { appContext.startActivity(browserIntent) }
+            .onFailure { _uiState.update { s -> s.copy(errorMessage = "No app available to open this link.") } }
+    }
+
+    fun setWifiOnly(enabled: Boolean) {
+        viewModelScope.launch { preferences.setWifiOnly(enabled) }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setNotificationsEnabled(enabled) }
+    }
+
+    fun setAutoRefreshGallery(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoRefreshGallery(enabled) }
+    }
+
+    fun setMaxConcurrent(count: Int) {
+        viewModelScope.launch { preferences.setMaxConcurrent(count) }
+    }
+
+    fun clearMessages() {
+        _uiState.update { it.copy(statusMessage = null, errorMessage = null) }
     }
 
     class Factory(
-        private val app: Application,
-        private val dao: AppDao,
-        private val onLibraryRefreshNeeded: () -> Unit
+        private val application: Application,
+        private val engine: MediaDownloadEngine,
+        private val preferences: DownloaderPreferences
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return DownloaderViewModel(app, dao, onLibraryRefreshNeeded) as T
+            return DownloaderViewModel(application, engine, preferences) as T
         }
     }
 }

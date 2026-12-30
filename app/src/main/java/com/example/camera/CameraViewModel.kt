@@ -9,6 +9,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDao
+import com.example.security.OwnerAuthManager
+import com.example.security.OwnerAuthState
+import com.example.security.OwnerVerifyResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -16,16 +20,23 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class CameraViewModel(
     private val app: Application,
     appDao: AppDao,
-    private val onRecordingSavedToLibrary: () -> Unit
+    private val onRecordingSavedToLibrary: () -> Unit,
+    val ownerAuthManager: OwnerAuthManager = OwnerAuthManager(
+        stateFile = OwnerAuthManager.defaultStateFile(app.applicationContext.filesDir)
+    )
 ) : AndroidViewModel(app) {
 
     private val repository = CameraRepository(app, appDao)
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private val _ownerAuthState = MutableStateFlow(OwnerAuthState())
+    val ownerAuthState: StateFlow<OwnerAuthState> = _ownerAuthState.asStateFlow()
 
     val recordings: StateFlow<List<RecordedMediaItem>> = repository.recordings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -98,8 +109,11 @@ class CameraViewModel(
     }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            _ownerAuthState.value = ownerAuthManager.loadState()
+        }
         CameraRecordingService.onStopRequested = {
-            stopRecording()
+            stopRecordingFromNotification()
         }
         CameraRecordingService.onServiceReady = { service ->
             if (_uiState.value.recordingState == RecordingState.IDLE) {
@@ -131,9 +145,54 @@ class CameraViewModel(
         }
     }
 
+    /**
+     * Always locks camera UI access on entry so the fixed owner password is required every time
+     * the user opens the Camera / Video Recording section. Does NOT interrupt active recording.
+     */
     fun openCameraScreen() {
-        _uiState.update { it.copy(isScreenOpen = true, isBackgroundActive = false) }
-        refreshRecordings()
+        viewModelScope.launch(Dispatchers.IO) {
+            _ownerAuthState.value = ownerAuthManager.loadState()
+        }
+        _uiState.update {
+            it.copy(
+                isScreenOpen = true,
+                isUnlocked = false,
+                isShowingRecordings = false,
+                isBackgroundActive = false
+            )
+        }
+    }
+
+    /**
+     * Verifies the fixed owner password strictly for the Camera / Video Recording System.
+     * On success, unlocks the recording interface and loads saved recordings.
+     */
+    suspend fun verifyRecordingPassword(candidate: String): OwnerVerifyResult {
+        _uiState.update { it.copy(isVerifyingPassword = true) }
+        return try {
+            val (result, state) = withContext(Dispatchers.Default) {
+                ownerAuthManager.verifyPassword(candidate)
+            }
+            _ownerAuthState.value = state
+            if (result is OwnerVerifyResult.Success) {
+                _uiState.update { it.copy(isUnlocked = true) }
+                refreshRecordings()
+            }
+            result
+        } finally {
+            _uiState.update { it.copy(isVerifyingPassword = false) }
+        }
+    }
+
+    /**
+     * Locks Camera UI access when the user leaves the app or locks the screen.
+     * Deliberately leaves any active authorized CameraRecordingService session running.
+     */
+    fun lockCameraAccess() {
+        _uiState.update { it.copy(isUnlocked = false, isShowingRecordings = false) }
+        viewModelScope.launch(Dispatchers.IO) {
+            _ownerAuthState.value = ownerAuthManager.markLocked()
+        }
     }
 
     fun closeCameraScreen() {
@@ -141,18 +200,27 @@ class CameraViewModel(
             _uiState.update {
                 it.copy(
                     isScreenOpen = false,
+                    isUnlocked = false,
+                    isShowingRecordings = false,
                     isBackgroundActive = true,
                     noticeMessage = "CAMERA RECORDING ACTIVE in notification. Tap Stop Recording anytime."
                 )
             }
         } else {
             manager.releaseIfIdle()
-            _uiState.update { it.copy(isScreenOpen = false, isShowingRecordings = false) }
+            _uiState.update {
+                it.copy(
+                    isScreenOpen = false,
+                    isUnlocked = false,
+                    isShowingRecordings = false
+                )
+            }
         }
     }
 
     fun attachPreview(owner: LifecycleOwner, view: PreviewView) {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         manager.attachPreview(
             owner = owner,
             view = view,
@@ -171,6 +239,7 @@ class CameraViewModel(
 
     fun switchCamera() {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         if (s.recordingState != RecordingState.IDLE) {
             _uiState.update { it.copy(noticeMessage = "Stop recording to switch cameras.") }
             return
@@ -182,6 +251,7 @@ class CameraViewModel(
 
     fun toggleMic() {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         if (s.recordingState != RecordingState.IDLE) {
             _uiState.update { it.copy(noticeMessage = "Microphone setting applies to the next recording.") }
             return
@@ -195,6 +265,7 @@ class CameraViewModel(
 
     fun toggleTorch() {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         if (!s.hasFlashUnit || s.lens == CameraLensOption.FRONT) {
             _uiState.update { it.copy(noticeMessage = "Flashlight is only available on the rear camera.") }
             return
@@ -206,33 +277,39 @@ class CameraViewModel(
 
     fun setZoom(ratio: Float) {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         val clamped = ratio.coerceIn(s.minZoomRatio, s.maxZoomRatio)
         _uiState.update { it.copy(zoomRatio = clamped) }
         manager.setZoomRatio(clamped)
     }
 
     fun setResolution(option: VideoResolutionOption) {
+        if (!_uiState.value.isUnlocked) return
         _uiState.update { it.copy(selectedResolution = option) }
         rebind()
     }
 
     fun setFps(option: VideoFpsOption) {
+        if (!_uiState.value.isUnlocked) return
         _uiState.update { it.copy(selectedFps = option) }
         rebind()
     }
 
     fun setQualityLevel(level: VideoQualityLevel) {
+        if (!_uiState.value.isUnlocked) return
         _uiState.update { it.copy(selectedQualityLevel = level) }
         rebind()
     }
 
     fun setSaveLocation(location: RecordingSaveLocation) {
+        if (!_uiState.value.isUnlocked) return
         _uiState.update { it.copy(saveLocation = location) }
         rebind()
     }
 
     private fun rebind() {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         manager.rebindWithConfig(
             lens = s.lens,
             resolution = s.selectedResolution,
@@ -245,6 +322,7 @@ class CameraViewModel(
 
     fun startRecording() {
         val s = _uiState.value
+        if (!s.isUnlocked) return
         if (!s.hasCameraPermission) {
             _uiState.update { it.copy(errorMessage = "Camera permission is required before recording.") }
             return
@@ -257,6 +335,7 @@ class CameraViewModel(
     }
 
     fun pauseOrResumeRecording() {
+        if (!_uiState.value.isUnlocked) return
         when (_uiState.value.recordingState) {
             RecordingState.RECORDING -> manager.pauseRecording()
             RecordingState.PAUSED -> manager.resumeRecording()
@@ -265,10 +344,17 @@ class CameraViewModel(
     }
 
     fun stopRecording() {
+        if (!_uiState.value.isUnlocked) return
+        manager.stopRecording()
+    }
+
+    private fun stopRecordingFromNotification() {
+        // Always allow stopping an active authorized recording from its visible notification.
         manager.stopRecording()
     }
 
     fun capturePhoto() {
+        if (!_uiState.value.isUnlocked) return
         if (!_uiState.value.hasCameraPermission) {
             _uiState.update { it.copy(errorMessage = "Camera permission is required to take a photo.") }
             return
@@ -278,6 +364,7 @@ class CameraViewModel(
     }
 
     fun setShowRecordings(show: Boolean) {
+        if (!_uiState.value.isUnlocked) return
         _uiState.update { it.copy(isShowingRecordings = show) }
         if (show) refreshRecordings()
     }
@@ -287,10 +374,12 @@ class CameraViewModel(
     }
 
     fun toggleFavorite(item: RecordedMediaItem) {
+        if (!_uiState.value.isUnlocked) return
         viewModelScope.launch { repository.toggleFavorite(item) }
     }
 
     fun renameRecording(item: RecordedMediaItem, newName: String) {
+        if (!_uiState.value.isUnlocked) return
         viewModelScope.launch {
             repository.renameRecording(item, newName)
                 .onSuccess { finalName ->
@@ -307,6 +396,7 @@ class CameraViewModel(
         item: RecordedMediaItem,
         onNeedSystemApproval: (Uri, RecordedMediaItem) -> Unit
     ) {
+        if (!_uiState.value.isUnlocked) return
         viewModelScope.launch {
             val deleted = repository.deleteDirectlyOrRequireApproval(item)
             if (deleted) {

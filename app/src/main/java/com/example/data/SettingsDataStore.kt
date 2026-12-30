@@ -40,6 +40,15 @@ class SettingsDataStore(private val context: Context) {
         val VOLUME_BOOST_PERCENT = androidx.datastore.preferences.core.intPreferencesKey("volume_boost_percent")
         val VOLUME_BOOST_GESTURE = booleanPreferencesKey("volume_boost_gesture_enabled")
         val UPDATE_REPO = stringPreferencesKey("update_github_repo")
+        val GESTURE_HORIZONTAL_SEEK = booleanPreferencesKey("gesture_horizontal_seek")
+        val GESTURE_BRIGHTNESS = booleanPreferencesKey("gesture_brightness")
+        val GESTURE_VOLUME = booleanPreferencesKey("gesture_volume")
+        val GESTURE_DOUBLE_TAP_SEEK = booleanPreferencesKey("gesture_double_tap_seek")
+        val GESTURE_DOUBLE_TAP_PLAY = booleanPreferencesKey("gesture_double_tap_play")
+        val GESTURE_PINCH_ZOOM = booleanPreferencesKey("gesture_pinch_zoom")
+        val GESTURE_TWO_FINGER_SPEED = booleanPreferencesKey("gesture_two_finger_speed")
+        val DOUBLE_TAP_SKIP_SECONDS = androidx.datastore.preferences.core.intPreferencesKey("double_tap_skip_seconds")
+        val SEEK_PREVIEW_THUMBNAIL = booleanPreferencesKey("seek_preview_thumbnail")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -52,6 +61,17 @@ class SettingsDataStore(private val context: Context) {
             }.getOrDefault(DecoderMode.AUTO),
             defaultSpeed = prefs[Keys.SPEED] ?: 1.0f,
             gesturesEnabled = prefs[Keys.GESTURES] ?: true,
+            horizontalSeekGestureEnabled = prefs[Keys.GESTURE_HORIZONTAL_SEEK] ?: true,
+            brightnessGestureEnabled = prefs[Keys.GESTURE_BRIGHTNESS] ?: true,
+            volumeGestureEnabled = prefs[Keys.GESTURE_VOLUME] ?: true,
+            doubleTapSeekGestureEnabled = prefs[Keys.GESTURE_DOUBLE_TAP_SEEK] ?: true,
+            doubleTapCenterPlayPauseEnabled = prefs[Keys.GESTURE_DOUBLE_TAP_PLAY] ?: true,
+            pinchZoomGestureEnabled = prefs[Keys.GESTURE_PINCH_ZOOM] ?: true,
+            twoFingerSpeedGestureEnabled = prefs[Keys.GESTURE_TWO_FINGER_SPEED] ?: false,
+            doubleTapSkipSeconds = (prefs[Keys.DOUBLE_TAP_SKIP_SECONDS] ?: 10).let {
+                if (it in setOf(5, 10, 15, 30)) it else 10
+            },
+            seekPreviewThumbnailEnabled = prefs[Keys.SEEK_PREVIEW_THUMBNAIL] ?: true,
             backgroundPlaybackEnabled = prefs[Keys.BACKGROUND_AUDIO] ?: true,
             autoPipEnabled = prefs[Keys.AUTO_PIP] ?: true,
             themeMode = runCatching {
@@ -97,6 +117,43 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setGesturesEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.GESTURES] = enabled }
+    }
+
+    suspend fun setHorizontalSeekGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_HORIZONTAL_SEEK] = enabled }
+    }
+
+    suspend fun setBrightnessGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_BRIGHTNESS] = enabled }
+    }
+
+    suspend fun setVolumeGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_VOLUME] = enabled }
+    }
+
+    suspend fun setDoubleTapSeekGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_DOUBLE_TAP_SEEK] = enabled }
+    }
+
+    suspend fun setDoubleTapCenterPlayPauseEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_DOUBLE_TAP_PLAY] = enabled }
+    }
+
+    suspend fun setPinchZoomGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_PINCH_ZOOM] = enabled }
+    }
+
+    suspend fun setTwoFingerSpeedGestureEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GESTURE_TWO_FINGER_SPEED] = enabled }
+    }
+
+    suspend fun setDoubleTapSkipSeconds(seconds: Int) {
+        val safe = if (seconds in setOf(5, 10, 15, 30)) seconds else 10
+        context.dataStore.edit { it[Keys.DOUBLE_TAP_SKIP_SECONDS] = safe }
+    }
+
+    suspend fun setSeekPreviewThumbnailEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SEEK_PREVIEW_THUMBNAIL] = enabled }
     }
 
     suspend fun setBackgroundPlaybackEnabled(enabled: Boolean) {

@@ -13,6 +13,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -75,6 +78,7 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VideoSettings
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -101,13 +105,16 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -128,6 +135,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -139,6 +147,8 @@ import com.example.data.PlayerUiState
 import com.example.data.SubtitleStyleConfig
 import com.example.data.formatDuration
 import com.example.player.PlaybackController
+import com.example.player.SeekGestureMath
+import com.example.player.SeekThumbnailProvider
 import com.example.player.VolumeBoostEngine
 import kotlinx.coroutines.delay
 import org.videolan.libvlc.util.VLCVideoLayout
@@ -147,9 +157,8 @@ import kotlin.math.abs
 private enum class GestureHudType {
     BRIGHTNESS,
     VOLUME,
-    SEEK,
-    REWIND,
-    FORWARD
+    ZOOM,
+    SPEED
 }
 
 @OptIn(UnstableApi::class)
@@ -184,9 +193,33 @@ fun VideoPlayerScreen(
         val current = activity?.window?.attributes?.screenBrightness ?: -1f
         mutableFloatStateOf(if (current in 0f..1f) current else 0.5f)
     }
+
+    // MX Player seeking, thumbnail preview, pinch zoom & double-tap state
+    val thumbnailProvider = remember(context) { SeekThumbnailProvider(context.applicationContext) }
+    val previewBitmap by thumbnailProvider.previewBitmap.collectAsStateWithLifecycle()
+    var showSeekPreview by remember { mutableStateOf(false) }
     var seekPreviewPos by remember { mutableLongStateOf(0L) }
+    var seekPreviewDeltaMs by remember { mutableLongStateOf(0L) }
     var isSeekingByGesture by remember { mutableStateOf(false) }
-    var seekAccumulatedPx by remember { mutableFloatStateOf(0f) }
+    var videoZoomScale by remember { mutableFloatStateOf(1f) }
+    var doubleTapVisible by remember { mutableStateOf(false) }
+    var doubleTapIsForward by remember { mutableStateOf(true) }
+    var doubleTapAccumSeconds by remember { mutableIntStateOf(0) }
+    var doubleTapToken by remember { mutableIntStateOf(0) }
+    var centerToggleVisible by remember { mutableStateOf(false) }
+    var centerToggleToken by remember { mutableIntStateOf(0) }
+    var centerTogglePlaying by remember { mutableStateOf(false) }
+
+    // Keep fresh values inside pointerInput coroutines without cancelling active drags on tick.
+    val latestPositionMs by rememberUpdatedState(playerState.positionMs)
+    val latestDurationMs by rememberUpdatedState(playerState.durationMs)
+    val latestIsSeekable by rememberUpdatedState(playerState.isSeekable)
+    val latestSettings by rememberUpdatedState(settings)
+    val latestIsLocked by rememberUpdatedState(isLocked)
+    val latestBoostPercent by rememberUpdatedState(playerState.volumeBoostPercent)
+    val latestSpeed by rememberUpdatedState(playerState.playbackSpeed)
+    val latestIsPlaying by rememberUpdatedState(playerState.isPlaying)
+    val latestCurrentItem by rememberUpdatedState(playerState.currentItem)
 
     // Dialog states
     var showSpeedDialog by remember { mutableStateOf(false) }
@@ -198,6 +231,7 @@ fun VideoPlayerScreen(
     var showSleepDialog by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var showVolumeBoostDialog by remember { mutableStateOf(false) }
+    var showGestureSettingsDialog by remember { mutableStateOf(false) }
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
 
@@ -207,6 +241,11 @@ fun VideoPlayerScreen(
         } else {
             onClose()
         }
+    }
+
+    LaunchedEffect(playerState.currentItem?.uriString) {
+        thumbnailProvider.prepareForUri(playerState.currentItem?.uri)
+        videoZoomScale = 1f
     }
 
     // Immersive full screen
@@ -219,6 +258,7 @@ fun VideoPlayerScreen(
         view.keepScreenOn = true
         onDispose {
             view.keepScreenOn = false
+            thumbnailProvider.release()
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             controller.attachVlcLayout(null)
@@ -232,6 +272,7 @@ fun VideoPlayerScreen(
         playerState.isPlaying,
         isLocked,
         hudType,
+        showSeekPreview,
         showSpeedDialog,
         showAspectDialog,
         showAudioDialog,
@@ -240,22 +281,40 @@ fun VideoPlayerScreen(
         showQueueDialog,
         showSleepDialog,
         showDiagnosticsDialog,
-        showVolumeBoostDialog
+        showVolumeBoostDialog,
+        showGestureSettingsDialog
     ) {
-        if (controlsVisible && playerState.isPlaying && hudType == null &&
+        if (controlsVisible && playerState.isPlaying && hudType == null && !showSeekPreview &&
             !showSpeedDialog && !showAspectDialog && !showAudioDialog &&
             !showVideoTrackDialog && !showSubtitleDialog && !showQueueDialog &&
-            !showSleepDialog && !showDiagnosticsDialog && !showVolumeBoostDialog
+            !showSleepDialog && !showDiagnosticsDialog && !showVolumeBoostDialog &&
+            !showGestureSettingsDialog
         ) {
             delay(3500L)
             controlsVisible = false
         }
     }
 
-    // Auto-clear transient HUD badges
-    LaunchedEffect(hudType) {
-        if (hudType == GestureHudType.REWIND || hudType == GestureHudType.FORWARD) {
-            delay(750L)
+    // Auto-clear transient double-tap badges (reset stacked count cleanly after pause)
+    LaunchedEffect(doubleTapToken) {
+        if (doubleTapToken > 0) {
+            delay(850L)
+            doubleTapVisible = false
+            doubleTapAccumSeconds = 0
+        }
+    }
+
+    LaunchedEffect(centerToggleToken) {
+        if (centerToggleToken > 0) {
+            delay(650L)
+            centerToggleVisible = false
+        }
+    }
+
+    // Auto-clear transient zoom/speed HUD
+    LaunchedEffect(hudType, hudText) {
+        if (hudType == GestureHudType.ZOOM || hudType == GestureHudType.SPEED) {
+            delay(900L)
             hudType = null
         }
     }
@@ -304,7 +363,12 @@ fun VideoPlayerScreen(
                 onRelease = {
                     controller.attachExoPlayerView(null)
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = videoZoomScale,
+                        scaleY = videoZoomScale
+                    )
             )
         } else {
             AndroidView(
@@ -320,7 +384,15 @@ fun VideoPlayerScreen(
                 update = { layout ->
                     controller.attachVlcLayout(layout)
                 },
-                modifier = Modifier.fillMaxSize()
+                onRelease = { layout ->
+                    controller.detachVlcLayout(layout)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = videoZoomScale,
+                        scaleY = videoZoomScale
+                    )
             )
         }
 
@@ -357,77 +429,213 @@ fun VideoPlayerScreen(
             }
         }
 
-        // Gesture Interceptor Layer (disabled when in PiP mode)
+        // Gesture Interceptor Layer (MX Player axis-locked swipe seek, brightness, volume,
+        // cumulative double-tap, pinch-to-zoom & optional two-finger vertical speed swipe)
         if (!isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(isLocked, settings.gesturesEnabled, playerState.durationMs) {
+                    // Multi-touch pass: pinch zoom & optional 2-finger vertical playback speed
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var multiActive = false
+                            var speedStart = latestSpeed
+                            var speedAccumDy = 0f
+                            var prevMidY = 0f
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.size >= 2 && !latestIsLocked && latestSettings.gesturesEnabled) {
+                                    val midY = (pressed[0].position.y + pressed[1].position.y) / 2f
+                                    if (!multiActive) {
+                                        multiActive = true
+                                        speedStart = latestSpeed
+                                        speedAccumDy = 0f
+                                        prevMidY = midY
+                                        if (isSeekingByGesture) {
+                                            isSeekingByGesture = false
+                                            showSeekPreview = false
+                                            thumbnailProvider.clearActivePreview()
+                                            controller.cancelScrubbing()
+                                        }
+                                    }
+                                    val zoomDelta = event.calculateZoom()
+                                    if (latestSettings.pinchZoomGestureEnabled && abs(zoomDelta - 1f) > 0.015f) {
+                                        val nextZoom = (videoZoomScale * zoomDelta).coerceIn(1.0f, 3.0f)
+                                        videoZoomScale = nextZoom
+                                        hudType = GestureHudType.ZOOM
+                                        hudFraction = ((nextZoom - 1f) / 2f).coerceIn(0f, 1f)
+                                        hudText = String.format("%.1f× Zoom", nextZoom)
+                                        pressed.forEach { it.consume() }
+                                    } else if (latestSettings.twoFingerSpeedGestureEnabled) {
+                                        val dy = midY - prevMidY
+                                        prevMidY = midY
+                                        if (abs(dy) > 1f) {
+                                            speedAccumDy += dy
+                                            val nextSpeed = SeekGestureMath.calculateTwoFingerSpeed(
+                                                startSpeed = speedStart,
+                                                totalDragDeltaY = speedAccumDy,
+                                                screenHeightPx = heightPx
+                                            )
+                                            controller.setPlaybackSpeed(nextSpeed)
+                                            hudType = GestureHudType.SPEED
+                                            hudFraction = ((nextSpeed - 0.25f) / 3.75f).coerceIn(0f, 1f)
+                                            hudText = String.format("Speed %.2f×", nextSpeed)
+                                            pressed.forEach { it.consume() }
+                                        }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+                    // Tap / Double-tap pass (never cancelled by live positionMs ticks)
+                    .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { controlsVisible = !controlsVisible },
+                            onTap = {
+                                if (!isSeekingByGesture) {
+                                    controlsVisible = !controlsVisible
+                                }
+                            },
                             onDoubleTap = { offset ->
-                                if (isLocked || !settings.gesturesEnabled) return@detectTapGestures
-                                when {
-                                    offset.x < widthPx * 0.33f -> {
-                                        controller.seekBy(-10_000L)
-                                        hudType = GestureHudType.REWIND
-                                        hudText = "-10s"
+                                val cfg = latestSettings
+                                if (latestIsLocked || !cfg.gesturesEnabled || isSeekingByGesture) return@detectTapGestures
+                                when (SeekGestureMath.classifyDoubleTapRegion(offset.x, widthPx)) {
+                                    SeekGestureMath.TapRegion.LEFT_REWIND -> {
+                                        if (!cfg.doubleTapSeekGestureEnabled) return@detectTapGestures
+                                        val step = cfg.doubleTapSkipSeconds
+                                        val accum = SeekGestureMath.calculateCumulativeDoubleTapSeconds(
+                                            currentAccumulatedSeconds = doubleTapAccumSeconds,
+                                            stepSeconds = step,
+                                            isForward = false
+                                        )
+                                        if (controller.seekBy(-(step * 1000L))) {
+                                            doubleTapIsForward = false
+                                            doubleTapAccumSeconds = accum
+                                            doubleTapVisible = true
+                                            doubleTapToken++
+                                        }
                                     }
-                                    offset.x > widthPx * 0.67f -> {
-                                        controller.seekBy(10_000L)
-                                        hudType = GestureHudType.FORWARD
-                                        hudText = "+10s"
+                                    SeekGestureMath.TapRegion.RIGHT_FORWARD -> {
+                                        if (!cfg.doubleTapSeekGestureEnabled) return@detectTapGestures
+                                        val step = cfg.doubleTapSkipSeconds
+                                        val accum = SeekGestureMath.calculateCumulativeDoubleTapSeconds(
+                                            currentAccumulatedSeconds = doubleTapAccumSeconds,
+                                            stepSeconds = step,
+                                            isForward = true
+                                        )
+                                        if (controller.seekBy(step * 1000L)) {
+                                            doubleTapIsForward = true
+                                            doubleTapAccumSeconds = accum
+                                            doubleTapVisible = true
+                                            doubleTapToken++
+                                        }
                                     }
-                                    else -> {
+                                    SeekGestureMath.TapRegion.CENTER_PLAY_PAUSE -> {
+                                        if (!cfg.doubleTapCenterPlayPauseEnabled) return@detectTapGestures
+                                        val willPlay = !latestIsPlaying
                                         controller.togglePlayPause()
+                                        centerTogglePlaying = willPlay
+                                        centerToggleVisible = true
+                                        centerToggleToken++
                                         controlsVisible = true
                                     }
                                 }
                             }
                         )
                     }
-                    .pointerInput(isLocked, settings.gesturesEnabled, playerState.positionMs, playerState.durationMs) {
-                        if (isLocked || !settings.gesturesEnabled) return@pointerInput
+                    // Single-finger axis-locked drag pass (stable key = Unit so playback ticks NEVER cancel drags!)
+                    .pointerInput(widthPx, heightPx) {
+                        var activeAxis = SeekGestureMath.DragAxis.NONE
+                        var dragStartX = 0f
+                        var dragStartPosMs = 0L
+                        var totalDx = 0f
+                        var totalDy = 0f
                         detectDragGestures(
-                            onDragStart = {
-                                seekAccumulatedPx = 0f
-                                seekPreviewPos = playerState.positionMs
+                            onDragStart = { offset ->
+                                activeAxis = SeekGestureMath.DragAxis.NONE
+                                dragStartX = offset.x
+                                dragStartPosMs = latestPositionMs
+                                totalDx = 0f
+                                totalDy = 0f
+                                seekPreviewPos = dragStartPosMs
+                                seekPreviewDeltaMs = 0L
                                 isSeekingByGesture = false
                             },
                             onDragEnd = {
-                                if (isSeekingByGesture) {
-                                    controller.seekTo(seekPreviewPos)
+                                if (activeAxis == SeekGestureMath.DragAxis.HORIZONTAL_SEEK && isSeekingByGesture) {
+                                    if (latestIsSeekable) {
+                                        controller.seekTo(seekPreviewPos)
+                                    } else {
+                                        controller.cancelScrubbing()
+                                    }
                                 }
+                                activeAxis = SeekGestureMath.DragAxis.NONE
                                 isSeekingByGesture = false
-                                hudType = null
+                                showSeekPreview = false
+                                thumbnailProvider.clearActivePreview()
+                                if (hudType == GestureHudType.BRIGHTNESS || hudType == GestureHudType.VOLUME) {
+                                    hudType = null
+                                }
                             },
                             onDragCancel = {
+                                if (activeAxis == SeekGestureMath.DragAxis.HORIZONTAL_SEEK) {
+                                    controller.cancelScrubbing()
+                                }
+                                activeAxis = SeekGestureMath.DragAxis.NONE
                                 isSeekingByGesture = false
-                                hudType = null
+                                showSeekPreview = false
+                                thumbnailProvider.clearActivePreview()
+                                if (hudType == GestureHudType.BRIGHTNESS || hudType == GestureHudType.VOLUME) {
+                                    hudType = null
+                                }
                             },
                             onDrag = { change, dragAmount ->
-                                val dx = dragAmount.x
-                                val dy = dragAmount.y
-                                val startX = change.position.x
-                                change.consume()
+                                val cfg = latestSettings
+                                if (latestIsLocked || !cfg.gesturesEnabled) return@detectDragGestures
+                                totalDx += dragAmount.x
+                                totalDy += dragAmount.y
 
-                                if (!isSeekingByGesture && abs(dx) > abs(dy) * 1.4f && abs(dx) > 6f) {
-                                    isSeekingByGesture = true
+                                if (activeAxis == SeekGestureMath.DragAxis.NONE) {
+                                    activeAxis = SeekGestureMath.classifyDragAxis(
+                                        totalDx = totalDx,
+                                        totalDy = totalDy,
+                                        startX = dragStartX,
+                                        screenWidthPx = widthPx,
+                                        horizontalSeekEnabled = cfg.horizontalSeekGestureEnabled,
+                                        brightnessEnabled = cfg.brightnessGestureEnabled,
+                                        volumeEnabled = cfg.volumeGestureEnabled
+                                    )
+                                    if (activeAxis == SeekGestureMath.DragAxis.HORIZONTAL_SEEK) {
+                                        isSeekingByGesture = true
+                                        showSeekPreview = true
+                                        controller.beginScrubbing()
+                                    }
                                 }
 
-                                if (isSeekingByGesture) {
-                                    seekAccumulatedPx += dx
-                                    val deltaMs = ((seekAccumulatedPx / widthPx) * 120_000f).toLong()
-                                    val dur = playerState.durationMs.coerceAtLeast(1L)
-                                    seekPreviewPos = (playerState.positionMs + deltaMs).coerceIn(0L, dur)
-                                    hudType = GestureHudType.SEEK
-                                    hudFraction = seekPreviewPos.toFloat() / dur.toFloat()
-                                    val sign = if (deltaMs >= 0) "+" else ""
-                                    hudText = "${formatDuration(seekPreviewPos)} (${sign}${deltaMs / 1000}s)"
-                                } else if (abs(dy) > abs(dx)) {
-                                    val step = -dy / (heightPx * 0.7f)
-                                    if (startX < widthPx * 0.5f) {
-                                        // Brightness (left vertical swipe)
+                                if (activeAxis != SeekGestureMath.DragAxis.NONE) {
+                                    change.consume()
+                                }
+
+                                when (activeAxis) {
+                                    SeekGestureMath.DragAxis.HORIZONTAL_SEEK -> {
+                                        val calc = SeekGestureMath.calculateSwipeSeekTarget(
+                                            dragStartPosMs = dragStartPosMs,
+                                            durationMs = latestDurationMs,
+                                            accumulatedDragPx = totalDx,
+                                            screenWidthPx = widthPx
+                                        )
+                                        seekPreviewPos = calc.targetMs
+                                        seekPreviewDeltaMs = calc.deltaMs
+                                        showSeekPreview = true
+                                        thumbnailProvider.requestFrame(
+                                            uri = latestCurrentItem?.uri,
+                                            positionMs = calc.targetMs,
+                                            enabled = cfg.seekPreviewThumbnailEnabled && latestIsSeekable
+                                        )
+                                    }
+                                    SeekGestureMath.DragAxis.VERTICAL_LEFT_BRIGHTNESS -> {
+                                        val step = -dragAmount.y / (heightPx * 0.72f)
                                         val next = (gestureBrightness + step).coerceIn(0.02f, 1.0f)
                                         gestureBrightness = next
                                         activity?.window?.let { win ->
@@ -438,11 +646,12 @@ fun VideoPlayerScreen(
                                         hudType = GestureHudType.BRIGHTNESS
                                         hudFraction = next
                                         hudText = "${(next * 100).toInt()}%"
-                                    } else {
-                                        // Volume & optional MX-style Volume Boost (right vertical swipe)
+                                    }
+                                    SeekGestureMath.DragAxis.VERTICAL_RIGHT_VOLUME -> {
+                                        val step = -dragAmount.y / (heightPx * 0.72f)
                                         val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                        val curBoost = playerState.volumeBoostPercent
-                                        val boostGestureOn = settings.volumeBoostGestureEnabled
+                                        val curBoost = latestBoostPercent
+                                        val boostGestureOn = cfg.volumeBoostGestureEnabled
                                         if (boostGestureOn && ((step > 0f && curVol >= maxVolume) || (step < 0f && curBoost > 100))) {
                                             val boostStep = (step * 140f).toInt()
                                             if (boostStep != 0) {
@@ -454,7 +663,7 @@ fun VideoPlayerScreen(
                                             }
                                         } else {
                                             val deltaVol = (step * maxVolume * 1.6f)
-                                            val newVol = (curVol + if (deltaVol > 0.25f) 1 else if (deltaVol < -0.25f) -1 else 0)
+                                            val newVol = (curVol + if (deltaVol > 0.22f) 1 else if (deltaVol < -0.22f) -1 else 0)
                                                 .coerceIn(0, maxVolume)
                                             if (newVol != curVol) {
                                                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
@@ -464,10 +673,12 @@ fun VideoPlayerScreen(
                                             hudText = "${(hudFraction * 100).toInt()}%"
                                         }
                                     }
+                                    SeekGestureMath.DragAxis.NONE -> Unit
                                 }
                             }
                         )
                     }
+                    .testTag("player_gesture_layer")
             )
         }
 
@@ -479,8 +690,49 @@ fun VideoPlayerScreen(
             )
         }
 
-        // Gesture HUD overlay
-        if (hudType != null && !isInPipMode) {
+        // MX Player-style side double-tap feedback pills
+        if (!isInPipMode) {
+            DoubleTapSeekFeedback(
+                visible = doubleTapVisible && !doubleTapIsForward,
+                isForward = false,
+                accumulatedSeconds = doubleTapAccumSeconds,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 36.dp)
+            )
+            DoubleTapSeekFeedback(
+                visible = doubleTapVisible && doubleTapIsForward,
+                isForward = true,
+                accumulatedSeconds = doubleTapAccumSeconds,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 36.dp)
+            )
+            CenterPlayPauseFeedback(
+                visible = centerToggleVisible,
+                isPlaying = centerTogglePlaying,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        // Professional floating seek preview panel (horizontal swipe OR seekbar drag)
+        if (!isInPipMode) {
+            FloatingSeekPreviewCard(
+                visible = showSeekPreview,
+                targetMs = seekPreviewPos,
+                durationMs = playerState.durationMs,
+                deltaMs = seekPreviewDeltaMs,
+                isSeekable = playerState.isSeekable,
+                thumbnail = previewBitmap,
+                showThumbnail = settings.seekPreviewThumbnailEnabled,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+            )
+        }
+
+        // Brightness / Volume / Zoom / Speed HUD overlay
+        if (hudType != null && !showSeekPreview && !isInPipMode) {
             Surface(
                 color = Color.Black.copy(alpha = 0.78f),
                 shape = RoundedCornerShape(16.dp),
@@ -494,9 +746,9 @@ fun VideoPlayerScreen(
                         imageVector = when (hudType) {
                             GestureHudType.BRIGHTNESS -> Icons.Rounded.BrightnessHigh
                             GestureHudType.VOLUME -> Icons.AutoMirrored.Rounded.VolumeUp
-                            GestureHudType.REWIND -> Icons.Rounded.FastRewind
-                            GestureHudType.FORWARD -> Icons.Rounded.FastForward
-                            else -> Icons.Rounded.SwapHoriz
+                            GestureHudType.ZOOM -> Icons.Rounded.AspectRatio
+                            GestureHudType.SPEED -> Icons.Rounded.Speed
+                            null -> Icons.Rounded.SwapHoriz
                         },
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
@@ -508,18 +760,16 @@ fun VideoPlayerScreen(
                         style = MaterialTheme.typography.titleMedium,
                         color = Color.White
                     )
-                    if (hudType == GestureHudType.BRIGHTNESS || hudType == GestureHudType.VOLUME || hudType == GestureHudType.SEEK) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { hudFraction.coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .width(120.dp)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = Color.White.copy(alpha = 0.25f)
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { hudFraction.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .width(120.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.White.copy(alpha = 0.25f)
+                    )
                 }
             }
         }
@@ -907,35 +1157,40 @@ fun VideoPlayerScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                             .align(Alignment.BottomCenter)
                     ) {
-                        val duration = playerState.durationMs.coerceAtLeast(1L)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = formatDuration(playerState.positionMs),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
-                            )
-                            Slider(
-                                value = (playerState.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f),
-                                onValueChange = { frac -> controller.seekTo((frac * duration).toLong()) },
-                                colors = SliderDefaults.colors(
-                                    thumbColor = MaterialTheme.colorScheme.primary,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 8.dp)
-                                    .testTag("player_seekbar")
-                            )
-                            Text(
-                                text = formatDuration(playerState.durationMs),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
-                            )
-                        }
+                        var barScrubStartMs by remember { mutableLongStateOf(0L) }
+                        MxTimelineSeekBar(
+                            positionMs = playerState.positionMs,
+                            bufferedPositionMs = playerState.bufferedPositionMs,
+                            durationMs = playerState.durationMs,
+                            isSeekable = playerState.isSeekable,
+                            onScrubStart = {
+                                barScrubStartMs = playerState.positionMs
+                                seekPreviewPos = barScrubStartMs
+                                seekPreviewDeltaMs = 0L
+                                showSeekPreview = true
+                                controller.beginScrubbing()
+                            },
+                            onScrubChange = { targetMs ->
+                                seekPreviewPos = targetMs
+                                seekPreviewDeltaMs = targetMs - barScrubStartMs
+                                showSeekPreview = true
+                                thumbnailProvider.requestFrame(
+                                    uri = playerState.currentItem?.uri,
+                                    positionMs = targetMs,
+                                    enabled = settings.seekPreviewThumbnailEnabled && playerState.isSeekable
+                                )
+                            },
+                            onScrubEnd = { targetMs ->
+                                showSeekPreview = false
+                                thumbnailProvider.clearActivePreview()
+                                controller.seekTo(targetMs)
+                            },
+                            onScrubCancel = {
+                                showSeekPreview = false
+                                thumbnailProvider.clearActivePreview()
+                                controller.cancelScrubbing()
+                            }
+                        )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1109,6 +1364,21 @@ fun VideoPlayerScreen(
                                 )
                             }
                             TextButton(
+                                onClick = { showGestureSettingsDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("player_gestures_btn")
+                            ) {
+                                Icon(Icons.Rounded.TouchApp, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    "Gestures",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            TextButton(
                                 onClick = { showDiagnosticsDialog = true },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                 modifier = Modifier.testTag("player_logs_btn")
@@ -1128,6 +1398,23 @@ fun VideoPlayerScreen(
                 }
             }
         }
+    }
+
+    if (showGestureSettingsDialog) {
+        GestureSettingsDialog(
+            settings = settings,
+            onDismiss = { showGestureSettingsDialog = false },
+            onUpdateMaster = { v -> controller.updateSettings { it.setGesturesEnabled(v) } },
+            onUpdateHorizontalSeek = { v -> controller.updateSettings { it.setHorizontalSeekGestureEnabled(v) } },
+            onUpdateBrightness = { v -> controller.updateSettings { it.setBrightnessGestureEnabled(v) } },
+            onUpdateVolume = { v -> controller.updateSettings { it.setVolumeGestureEnabled(v) } },
+            onUpdateDoubleTapSeek = { v -> controller.updateSettings { it.setDoubleTapSeekGestureEnabled(v) } },
+            onUpdateDoubleTapPlayPause = { v -> controller.updateSettings { it.setDoubleTapCenterPlayPauseEnabled(v) } },
+            onUpdatePinchZoom = { v -> controller.updateSettings { it.setPinchZoomGestureEnabled(v) } },
+            onUpdateTwoFingerSpeed = { v -> controller.updateSettings { it.setTwoFingerSpeedGestureEnabled(v) } },
+            onUpdateThumbnailPreview = { v -> controller.updateSettings { it.setSeekPreviewThumbnailEnabled(v) } },
+            onUpdateSkipSeconds = { sec -> controller.updateSettings { it.setDoubleTapSkipSeconds(sec) } }
+        )
     }
 
     // Speed Dialog (0.25x to 4x)

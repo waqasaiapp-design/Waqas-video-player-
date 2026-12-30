@@ -8,6 +8,7 @@
     <string name="nav_videos">ویڈیوز</string>
     <string name="nav_folders">فولڈرز</string>
     <string name="nav_music">میوزک</string>
+    <string name="nav_downloads">ڈاؤن لوڈز</string>
     <string name="nav_private">نجی فولڈر</string>
     <string name="nav_settings">ترتیبات</string>
 
@@ -226,12 +227,6 @@
     <string name="share_apps">ایپس شیئر</string>
     <string name="share_phone_clone">فون کلون</string>
     <string name="share_history">ہسٹری</string>
-
-    <!-- Video Downloader -->
-    <string name="nav_downloader">ڈاؤنلوڈ</string>
-    <string name="downloader_title">ویڈیو ڈاؤن لوڈر</string>
-    <string name="dl_paste_hint">ویڈیو لنک پیسٹ کریں</string>
-    <string name="dl_button">چیک کریں اور ڈاؤنلوڈ کریں</string>
 
     <!-- Camera Video Recorder -->
     <string name="nav_camera">کیمرہ</string>

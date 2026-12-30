@@ -23,6 +23,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -61,9 +64,11 @@ class AppLockService : Service() {
             }
         }.isSuccess
         if (!started) {
+            _isRunning.value = false
             stopSelf()
             return
         }
+        _isRunning.value = true
 
         runCatching {
             ContextCompat.registerReceiver(
@@ -96,10 +101,13 @@ class AppLockService : Service() {
         monitorJob = serviceScope.launch {
             while (isActive) {
                 val settings = latestSettings
+                if (!AppLockManager.hasUsageStatsPermission(this@AppLockService)) {
+                    stopSelf()
+                    break
+                }
                 if (settings.appLockServiceEnabled &&
                     settings.hasPin &&
-                    settings.lockedAppPackages.isNotEmpty() &&
-                    AppLockManager.hasUsageStatsPermission(this@AppLockService)
+                    settings.lockedAppPackages.isNotEmpty()
                 ) {
                     val now = System.currentTimeMillis()
                     val fgPkg = AppLockManager.queryLatestForegroundPackage(this@AppLockService)
@@ -147,6 +155,7 @@ class AppLockService : Service() {
     }
 
     override fun onDestroy() {
+        _isRunning.value = false
         runCatching { unregisterReceiver(screenOffReceiver) }
         monitorJob?.cancel()
         serviceScope.cancel()
@@ -198,5 +207,7 @@ class AppLockService : Service() {
     companion object {
         private const val CHANNEL_ID = "waqas_app_lock_channel"
         private const val NOTIFICATION_ID = 7701
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
     }
 }

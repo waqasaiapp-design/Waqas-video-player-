@@ -123,7 +123,7 @@
                 <data android:mimeType="audio/*" />
             </intent-filter>
 
-            <!-- Receive shared video links from Facebook, TikTok, browsers, etc. -->
+            <!-- Receive shared links for the Download Center -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -147,17 +147,17 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice|dataSync" />
 
-        <!-- Foreground service for authorized background media downloads -->
-        <service
-            android:name=".downloader.DownloadForegroundService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
         <!-- Transparent foreground service for user-started camera video recording -->
         <service
             android:name=".camera.CameraRecordingService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
+
+        <!-- Foreground dataSync service for authorized media downloads -->
+        <service
+            android:name=".downloader.DownloadCenterService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Native App Lock foreground monitor service (only runs when user enables App Lock) -->
         <service

@@ -23,10 +23,13 @@ data class LockCenterUiState(
     val biometricCaps: BiometricCapabilityStatus = BiometricCapabilityStatus(),
     val hasUsageAccess: Boolean = false,
     val hasOverlayPermission: Boolean = false,
+    val usageDiagnostic: UsageAccessDiagnostic = UsageAccessDiagnostic(),
+    val isAppLockServiceRunning: Boolean = false,
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val isLoadingApps: Boolean = false,
     val importProgress: VaultImportProgress? = null,
     val pendingOriginalDeleteUris: List<String> = emptyList(),
+    val pendingUnresolvedOriginalNames: List<String> = emptyList(),
     val statusMessage: String? = null,
     val freshlyGeneratedRecoveryCode: String? = null
 )
@@ -58,6 +61,11 @@ class LockCenterViewModel(
 
     init {
         viewModelScope.launch {
+            AppLockService.isRunning.collect { running ->
+                _uiState.update { it.copy(isAppLockServiceRunning = running) }
+            }
+        }
+        viewModelScope.launch {
             securityPreferences.migrateLegacyPinIfNeeded()
             vaultRepository.initializeAndLoad()
             val current = securityPreferences.currentState()
@@ -71,13 +79,14 @@ class LockCenterViewModel(
 
     fun refreshSystemStatuses() {
         val caps = BiometricAuthHelper.inspectCapabilities(appContext)
-        val usage = AppLockManager.hasUsageStatsPermission(appContext)
-        val overlay = AppLockManager.hasOverlayPermission(appContext)
+        val diag = AppLockManager.inspectUsageAccess(appContext)
         _uiState.update {
             it.copy(
                 biometricCaps = caps,
-                hasUsageAccess = usage,
-                hasOverlayPermission = overlay
+                hasUsageAccess = diag.hasUsageAccess,
+                hasOverlayPermission = diag.hasOverlayPermission,
+                usageDiagnostic = diag,
+                isAppLockServiceRunning = AppLockService.isRunning.value
             )
         }
         AppLockManager.syncServiceState(appContext, settingsState.value)
@@ -327,15 +336,24 @@ class LockCenterViewModel(
                 if (result.imported.isNotEmpty()) {
                     append("Encrypted & verified ${result.imported.size} $label${if (result.imported.size == 1) "" else "s"}.")
                 }
+                if (result.skippedDuplicates.isNotEmpty()) {
+                    if (isNotEmpty()) append(" ")
+                    append("Skipped ${result.skippedDuplicates.size} duplicate${if (result.skippedDuplicates.size == 1) "" else "s"}.")
+                }
+                if (result.unresolvedOriginals.isNotEmpty() && result.originalUrisReadyToDelete.isEmpty()) {
+                    if (isNotEmpty()) append(" ")
+                    append("Original could not be auto-removed from gallery; please remove manually if needed.")
+                }
                 if (result.failedNames.isNotEmpty()) {
                     if (isNotEmpty()) append(" ")
-                    append("Failed: ${result.failedNames.size}.")
+                    append("Failed: ${result.failedNames.size} (originals kept safe).")
                 }
             }
             _uiState.update {
                 it.copy(
                     importProgress = null,
                     pendingOriginalDeleteUris = result.originalUrisReadyToDelete,
+                    pendingUnresolvedOriginalNames = result.unresolvedOriginals,
                     statusMessage = msg.ifBlank { "No files imported." }
                 )
             }
@@ -343,19 +361,33 @@ class LockCenterViewModel(
     }
 
     fun clearPendingOriginalDeletes() {
-        _uiState.update { it.copy(pendingOriginalDeleteUris = emptyList()) }
+        _uiState.update {
+            it.copy(
+                pendingOriginalDeleteUris = emptyList(),
+                pendingUnresolvedOriginalNames = emptyList()
+            )
+        }
     }
 
     fun restoreVaultEntry(entry: VaultEntry, removeAfterRestore: Boolean = true) {
         viewModelScope.launch {
             vaultRepository.restoreToGallery(entry, removeAfterRestore)
                 .onSuccess { path ->
-                    _uiState.update { it.copy(statusMessage = "Restored to $path") }
+                    val actionMsg = if (removeAfterRestore) {
+                        "Restored to $path"
+                    } else {
+                        "Exported copy to $path (kept locked in vault)"
+                    }
+                    _uiState.update { it.copy(statusMessage = actionMsg) }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(statusMessage = err.message ?: "Restore failed — private copy kept safe.") }
                 }
         }
+    }
+
+    fun exportVaultEntryCopy(entry: VaultEntry) {
+        restoreVaultEntry(entry, removeAfterRestore = false)
     }
 
     fun deleteVaultEntry(entry: VaultEntry) {

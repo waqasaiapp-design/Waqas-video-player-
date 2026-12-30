@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
@@ -14,6 +15,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Rational
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.content.ContextWrapper
 import android.content.res.AssetManager
 import android.content.res.Resources
@@ -98,6 +100,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.example.data.AppLanguage
@@ -125,13 +129,15 @@ import com.example.ui.screens.SettingsScreen
 import com.example.camera.CameraRecordingService
 import com.example.camera.CameraViewModel
 import com.example.camera.RecordingState
-import com.example.downloader.DownloaderViewModel
 import com.example.share.ShareViewModel
 import com.example.ui.screens.CameraRecorderScreen
-import com.example.ui.screens.DownloaderScreen
 import com.example.security.LockCenterViewModel
 import com.example.ui.screens.lockcenter.AppSelfLockGate
 import com.example.ui.screens.lockcenter.LockCenterScreen
+import com.example.ui.screens.lockcenter.OwnerLockScreen
+import com.example.downloader.DownloadCenterService
+import com.example.downloader.DownloaderViewModel
+import com.example.ui.screens.downloader.DownloaderScreen
 import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.screens.share.ShareRootScreen
 import com.example.update.AppUpdateViewModel
@@ -145,9 +151,9 @@ class MainActivity : FragmentActivity() {
     private lateinit var viewModel: MainViewModel
     private lateinit var photoViewModel: PhotoGalleryViewModel
     private lateinit var shareViewModel: ShareViewModel
-    private lateinit var downloaderViewModel: DownloaderViewModel
     private lateinit var cameraViewModel: CameraViewModel
     private lateinit var lockCenterViewModel: LockCenterViewModel
+    private lateinit var downloaderViewModel: DownloaderViewModel
     private lateinit var appUpdateViewModel: AppUpdateViewModel
     private val inPipMode = mutableStateOf(false)
     private var pendingDeleteItem: MediaItemModel? = null
@@ -157,6 +163,9 @@ class MainActivity : FragmentActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 lockCenterViewModel.onScreenTurnedOff()
+                if (::cameraViewModel.isInitialized) {
+                    cameraViewModel.lockCameraAccess()
+                }
             }
         }
     }
@@ -185,13 +194,6 @@ class MainActivity : FragmentActivity() {
             ShareViewModel.Factory(app, app.container.appDao)
         )[ShareViewModel::class.java]
 
-        downloaderViewModel = ViewModelProvider(
-            this,
-            DownloaderViewModel.Factory(app, app.container.appDao) {
-                viewModel.refreshLibrary()
-            }
-        )[DownloaderViewModel::class.java]
-
         cameraViewModel = ViewModelProvider(
             this,
             CameraViewModel.Factory(app, app.container.appDao) {
@@ -207,6 +209,25 @@ class MainActivity : FragmentActivity() {
                 vaultRepository = app.container.vaultRepository
             )
         )[LockCenterViewModel::class.java]
+
+        downloaderViewModel = ViewModelProvider(
+            this,
+            DownloaderViewModel.Factory(
+                application = app,
+                engine = app.container.mediaDownloadEngine,
+                preferences = app.container.downloaderPreferences
+            )
+        )[DownloaderViewModel::class.java]
+
+        lifecycleScope.launch {
+            app.container.mediaDownloadEngine.completedEvents.collect { record ->
+                if (record.isImage) {
+                    photoViewModel.refreshPhotos()
+                } else {
+                    viewModel.refreshLibrary()
+                }
+            }
+        }
 
         appUpdateViewModel = ViewModelProvider(
             this,
@@ -254,9 +275,9 @@ class MainActivity : FragmentActivity() {
                         viewModel = viewModel,
                         photoViewModel = photoViewModel,
                         shareViewModel = shareViewModel,
-                        downloaderViewModel = downloaderViewModel,
                         cameraViewModel = cameraViewModel,
                         lockCenterViewModel = lockCenterViewModel,
+                        downloaderViewModel = downloaderViewModel,
                         appUpdateViewModel = appUpdateViewModel,
                         isInPipMode = inPipMode.value,
                         onEnterPip = { enterVideoPipMode() },
@@ -281,8 +302,13 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (::lockCenterViewModel.isInitialized && !isChangingConfigurations) {
-            lockCenterViewModel.onAppBackgrounded()
+        if (!isChangingConfigurations) {
+            if (::lockCenterViewModel.isInitialized) {
+                lockCenterViewModel.onAppBackgrounded()
+            }
+            if (::cameraViewModel.isInitialized) {
+                cameraViewModel.lockCameraAccess()
+            }
         }
     }
 
@@ -344,6 +370,10 @@ class MainActivity : FragmentActivity() {
             cameraViewModel.openCameraScreen()
             return
         }
+        if (intent.getBooleanExtra(DownloadCenterService.EXTRA_OPEN_DOWNLOADER, false)) {
+            viewModel.setDestination(MainDestination.DOWNLOADER)
+            return
+        }
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 intent.data?.let { uri ->
@@ -359,13 +389,13 @@ class MainActivity : FragmentActivity() {
                 }
             }
             Intent.ACTION_SEND -> {
-                if (intent.type?.startsWith("text/") == true) {
-                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-                    if (sharedText.isNotBlank()) {
+                if (intent.type?.startsWith("text/", ignoreCase = true) == true) {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+                    if (sharedText.isNotEmpty()) {
+                        downloaderViewModel.updateUrlInput(sharedText, autoOpenHome = true)
                         viewModel.setDestination(MainDestination.DOWNLOADER)
-                        downloaderViewModel.handleSharedText(sharedText)
+                        return
                     }
-                    return
                 }
                 val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -407,9 +437,9 @@ private fun WaqasPlayerRoot(
     viewModel: MainViewModel,
     photoViewModel: PhotoGalleryViewModel,
     shareViewModel: ShareViewModel,
-    downloaderViewModel: DownloaderViewModel,
     cameraViewModel: CameraViewModel,
     lockCenterViewModel: LockCenterViewModel,
+    downloaderViewModel: DownloaderViewModel,
     appUpdateViewModel: AppUpdateViewModel,
     isInPipMode: Boolean,
     onEnterPip: () -> Unit,
@@ -434,13 +464,31 @@ private fun WaqasPlayerRoot(
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
     val lockUiState by lockCenterViewModel.uiState.collectAsStateWithLifecycle()
+    val cameraScreenState by cameraViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // Protect Lock Center, optional self-lock, and Camera Recording screens from screenshots / Recents
+    val shouldProtectScreen = uiState.destination == MainDestination.PRIVATE ||
+        lockUiState.isAppSelfLocked ||
+        cameraScreenState.isScreenOpen
+    LaunchedEffect(shouldProtectScreen) {
+        if (shouldProtectScreen) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
 
     val vaultOriginalDeleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) {
-        viewModel.refreshLibrary()
-        photoViewModel.refreshPhotos()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.refreshLibrary()
+            photoViewModel.refreshPhotos()
+            viewModel.showToast("Original file(s) removed from public Gallery. Encrypted copies are safe in Vault.")
+        } else {
+            viewModel.showToast("Originals kept in Gallery. Your encrypted copies are still safe in Vault.")
+        }
     }
 
     val requiredPermissions = remember {
@@ -780,8 +828,23 @@ private fun WaqasPlayerRoot(
         cameraViewModel.openCameraScreen()
     }
 
-    // Full-screen Camera Video Recorder Page
+    // Full-screen Camera Video Recorder Page — protected strictly by fixed owner password.
     if (cameraUiState.isScreenOpen) {
+        if (!cameraUiState.isUnlocked) {
+            val cameraOwnerState by cameraViewModel.ownerAuthState.collectAsStateWithLifecycle()
+            OwnerLockScreen(
+                activity = activity,
+                ownerState = cameraOwnerState,
+                biometricCaps = com.example.security.BiometricCapabilityStatus(),
+                fingerprintPrefEnabled = false,
+                facePrefEnabled = false,
+                isVerifying = cameraUiState.isVerifyingPassword,
+                onVerifyPassword = { password -> cameraViewModel.verifyRecordingPassword(password) },
+                onBiometricAuthenticated = { false },
+                onBackPressed = { cameraViewModel.closeCameraScreen() }
+            )
+            return
+        }
         LaunchedEffect(Unit) {
             refreshCameraPermissions()
         }
@@ -916,16 +979,16 @@ private fun WaqasPlayerRoot(
         Triple(MainDestination.VIDEOS, R.string.nav_videos, Icons.Rounded.VideoLibrary),
         Triple(MainDestination.PHOTOS, R.string.nav_photos, Icons.Rounded.PhotoLibrary),
         Triple(MainDestination.AUDIO, R.string.nav_music, Icons.Rounded.Audiotrack),
-        Triple(MainDestination.DOWNLOADER, R.string.nav_downloader, Icons.Rounded.Download),
+        Triple(MainDestination.DOWNLOADER, R.string.nav_downloads, Icons.Rounded.Download),
         Triple(MainDestination.SHARE, R.string.nav_share, Icons.Rounded.SwapHoriz)
     )
     val railItems = listOf(
         Triple(MainDestination.VIDEOS, R.string.nav_videos, Icons.Rounded.VideoLibrary),
         Triple(MainDestination.PHOTOS, R.string.nav_photos, Icons.Rounded.PhotoLibrary),
         Triple(MainDestination.AUDIO, R.string.nav_music, Icons.Rounded.Audiotrack),
+        Triple(MainDestination.DOWNLOADER, R.string.nav_downloads, Icons.Rounded.Download),
         Triple(MainDestination.CAMERA, R.string.nav_camera, Icons.Rounded.Videocam),
         Triple(MainDestination.FOLDERS, R.string.nav_folders, Icons.Rounded.Folder),
-        Triple(MainDestination.DOWNLOADER, R.string.nav_downloader, Icons.Rounded.Download),
         Triple(MainDestination.SHARE, R.string.nav_share, Icons.Rounded.SwapHoriz),
         Triple(MainDestination.SETTINGS, R.string.nav_settings, Icons.Rounded.Settings)
     )
@@ -1071,66 +1134,6 @@ private fun WaqasPlayerRoot(
                                 onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
                             )
                         }
-                        MainDestination.DOWNLOADER -> {
-                            DownloaderScreen(
-                                viewModel = downloaderViewModel,
-                                onOpenInPlayer = { dl ->
-                                    val targetUri = when {
-                                        dl.savedUriString.isNotBlank() -> Uri.parse(dl.savedUriString)
-                                        dl.savedAbsolutePath.isNotBlank() -> Uri.fromFile(java.io.File(dl.savedAbsolutePath))
-                                        else -> null
-                                    }
-                                    if (targetUri != null) {
-                                        viewModel.playExternalUri(targetUri, dl.mimeType)
-                                    } else {
-                                        viewModel.showToast("Saved file could not be located")
-                                    }
-                                },
-                                onShareDownloaded = { dl ->
-                                    val targetUri = when {
-                                        dl.savedUriString.startsWith("content://") -> Uri.parse(dl.savedUriString)
-                                        dl.savedAbsolutePath.isNotBlank() -> {
-                                            val file = java.io.File(dl.savedAbsolutePath)
-                                            runCatching {
-                                                androidx.core.content.FileProvider.getUriForFile(
-                                                    activity,
-                                                    "${activity.packageName}.fileprovider",
-                                                    file
-                                                )
-                                            }.getOrNull()
-                                        }
-                                        dl.savedUriString.isNotBlank() -> {
-                                            val parsed = Uri.parse(dl.savedUriString)
-                                            if (parsed.scheme == "file" && parsed.path != null) {
-                                                runCatching {
-                                                    androidx.core.content.FileProvider.getUriForFile(
-                                                        activity,
-                                                        "${activity.packageName}.fileprovider",
-                                                        java.io.File(parsed.path!!)
-                                                    )
-                                                }.getOrNull()
-                                            } else parsed
-                                        }
-                                        else -> null
-                                    }
-                                    if (targetUri != null) {
-                                        runCatching {
-                                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                                type = dl.mimeType.ifBlank { if (dl.isAudioOnly) "audio/*" else "video/*" }
-                                                putExtra(Intent.EXTRA_STREAM, targetUri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            activity.startActivity(Intent.createChooser(intent, "Share ${dl.fileName}"))
-                                        }.onFailure {
-                                            viewModel.showToast("Unable to share downloaded file")
-                                        }
-                                    } else {
-                                        viewModel.showToast("Downloaded file could not be located for sharing")
-                                    }
-                                },
-                                onOpenSettings = { viewModel.setDestination(MainDestination.SETTINGS) }
-                            )
-                        }
                         MainDestination.AUDIO -> {
                             LaunchedEffect(Unit) {
                                 hasAudioPermission = audioPermissionCheck()
@@ -1163,6 +1166,27 @@ private fun WaqasPlayerRoot(
                                 onRemoveFromPlaylist = { plId, uri -> viewModel.removeItemFromPlaylist(plId, uri) }
                             )
                         }
+                        MainDestination.DOWNLOADER -> {
+                            DownloaderScreen(
+                                viewModel = downloaderViewModel,
+                                onPlayDownloadedVideo = { uri, mime ->
+                                    viewModel.playExternalUri(uri, mime)
+                                },
+                                onShareDownloadedFile = { uri, mime, title ->
+                                    runCatching {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = mime.ifBlank { "*/*" }
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        activity.startActivity(Intent.createChooser(shareIntent, "Share $title"))
+                                    }.onFailure {
+                                        viewModel.showToast("Unable to share file.")
+                                    }
+                                },
+                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
+                            )
+                        }
                         MainDestination.SHARE -> {
                             ShareRootScreen(
                                 viewModel = shareViewModel,
@@ -1185,18 +1209,21 @@ private fun WaqasPlayerRoot(
                                 onPlayAudioLegacy = { item, queue -> viewModel.playAsAudio(item, queue) },
                                 onRestoreLegacyVideo = { viewModel.restoreFromPrivate(it) },
                                 onRequestDeleteOriginalUris = { uris ->
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    val validUris = uris.filter { it.scheme.equals("content", ignoreCase = true) }
+                                    if (validUris.isEmpty()) {
+                                        viewModel.showToast("Could not link selected file(s) to public Gallery. Please remove manually if needed.")
+                                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                         runCatching {
-                                            val req = MediaStore.createDeleteRequest(activity.contentResolver, uris)
+                                            val req = MediaStore.createDeleteRequest(activity.contentResolver, validUris)
                                             vaultOriginalDeleteLauncher.launch(
                                                 IntentSenderRequest.Builder(req.intentSender).build()
                                             )
-                                        }.onFailure {
-                                            viewModel.showToast("Could not request original removal from gallery.")
+                                        }.onFailure { err ->
+                                            viewModel.showToast("Gallery removal request failed: ${err.message ?: "unsupported file URI"}")
                                         }
                                     } else {
                                         var removed = 0
-                                        uris.forEach { uri ->
+                                        validUris.forEach { uri ->
                                             runCatching {
                                                 if (activity.contentResolver.delete(uri, null, null) > 0) removed++
                                             }
@@ -1391,7 +1418,7 @@ private fun WaqasPlayerRoot(
         )
     }
 
-    // Whole-app Lock Gate (when enabled in Lock Center -> Security Settings)
+    // Optional Lock Center self-lock (completely separate from the Camera recording password)
     if (lockUiState.isAppSelfLocked && !isInPipMode) {
         AppSelfLockGate(
             activity = activity,

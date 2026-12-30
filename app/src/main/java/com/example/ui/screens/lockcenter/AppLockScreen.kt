@@ -26,12 +26,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -43,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -58,12 +62,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.security.AppLockManager
 import com.example.security.InstalledAppInfo
 import com.example.security.SecuritySettingsState
+import com.example.security.UsageAccessDiagnostic
 import com.example.ui.theme.AzureBlue
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.ObsidianCanvas
 import com.example.ui.theme.SlateContainer
 import com.example.ui.theme.SlateOutline
@@ -77,14 +86,33 @@ fun AppLockScreen(
     isLoading: Boolean,
     hasUsageAccess: Boolean,
     hasOverlayPermission: Boolean,
+    usageDiagnostic: UsageAccessDiagnostic,
+    isServiceRunning: Boolean,
     onToggleServiceEnabled: (Boolean) -> Unit,
     onToggleAppLocked: (String, Boolean) -> Unit,
     onRefreshPermissions: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var searchQuery by remember { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("ALL") } // ALL, LOCKED, POPULAR
+    val enforcementActive = AppLockManager.isEnforcementActive(
+        settings = settings,
+        hasUsageAccess = hasUsageAccess,
+        hasOverlayPermission = hasOverlayPermission,
+        serviceRunning = isServiceRunning
+    )
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val filteredApps = remember(installedApps, searchQuery, filterMode) {
         val q = searchQuery.trim().lowercase()
@@ -138,6 +166,59 @@ fun AppLockScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Honest live enforcement banner
+            item {
+                val bannerColor = if (enforcementActive) ElectricCyan else CinemaAmber
+                val statusTitle = if (enforcementActive) {
+                    "App Lock Protection Active"
+                } else {
+                    "App Lock Not Yet Enforcing"
+                }
+                val missingReason = when {
+                    enforcementActive -> "Actively protecting ${settings.lockedAppPackages.size} selected app(s) with PIN/biometrics."
+                    !settings.hasPin -> "Create a Lock Center PIN first."
+                    !settings.appLockServiceEnabled -> "Turn ON the App Lock switch in the top-right corner."
+                    settings.lockedAppPackages.isEmpty() -> "Select at least one app below to lock."
+                    !hasUsageAccess -> "Usage Access permission is not granted yet."
+                    !hasOverlayPermission -> "Grant Display Over Other Apps so Android 10–16 allows the lock screen to open."
+                    !isServiceRunning -> "Protection service is starting — tap Refresh Status to verify."
+                    else -> "Setup incomplete."
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SlateContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, bannerColor.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .testTag("applock_enforcement_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (enforcementActive) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = bannerColor,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = statusTitle,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = bannerColor
+                            )
+                            Text(
+                                text = missingReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             // Permission cards
             item {
                 PermissionStatusCard(
@@ -152,13 +233,81 @@ fun AppLockScreen(
                     onAction = { AppLockManager.openUsageAccessSettings(context) }
                 )
             }
+
+            // Android 13–16 Restricted Settings ("App was denied access") official manual guide
+            if (!hasUsageAccess && usageDiagnostic.requiresRestrictedSettingsGuide) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = SlateContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, ErrorRed.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                            .testTag("applock_restricted_settings_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = CinemaAmber,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Fix \"App was denied access\" (Android 13–16)",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = CinemaAmber
+                                )
+                            }
+                            Text(
+                                text = "Android restricts Usage Access for apps installed outside Google Play (Enhanced Confirmation Mode / Restricted Settings). Unlock it manually using Android's official App Info screen:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "1. Tap \"Grant Access\" above once (even if blocked).\n" +
+                                    "2. Tap \"Open App Info\" below.\n" +
+                                    "3. Tap the ⋮ menu (top-right) → \"Allow restricted settings\".\n" +
+                                    "4. Return here, tap \"Grant Access\", and turn ON Usage Access.\n" +
+                                    "5. Enable \"Display Over Other Apps\" below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { AppLockManager.openAppInfoSettings(context) },
+                                    modifier = Modifier.weight(1f).testTag("applock_open_app_info_btn")
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open App Info", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { AppLockManager.openUsageAccessSettings(context) },
+                                    modifier = Modifier.weight(1f).testTag("applock_open_usage_btn")
+                                ) {
+                                    Text("Usage Access", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 PermissionStatusCard(
                     title = "Display Over Other Apps",
                     subtitle = if (hasOverlayPermission) {
-                        "Granted — Smooth lock screen overlay ready."
+                        "Granted — Lock screen overlay can launch reliably."
                     } else {
-                        "Recommended on Android 10–16 for reliable lock screen launching."
+                        "Required on Android 10–16 so WAQAS can show the lock screen over protected apps."
                     },
                     granted = hasOverlayPermission,
                     actionLabel = "Enable Overlay",
@@ -185,7 +334,7 @@ fun AppLockScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Note: Android restricts locking certain core system screens (e.g., System UI, Lock Screen, Permission Dialogs) to prevent lock-screen loops. Settings has a 20s grace period after tapping Grant Access.",
+                            text = "Note: Android restricts locking core system screens (System UI, Lock Screen, Permission Dialogs) to prevent lock-screen loops. Settings has a grace period after tapping Grant Access or Open App Info. WAQAS does not use Accessibility Service workarounds because Android also restricts them and Google Play reserves Accessibility for disability tools.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

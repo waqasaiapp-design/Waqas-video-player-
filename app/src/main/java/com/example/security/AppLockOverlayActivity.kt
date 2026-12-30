@@ -2,6 +2,7 @@ package com.example.security
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -49,6 +50,7 @@ class AppLockOverlayActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         val targetPackage = intent?.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
         if (targetPackage.isBlank()) {
@@ -104,7 +106,6 @@ class AppLockOverlayActivity : FragmentActivity() {
                 }
 
                 BackHandler {
-                    // Return to Home screen instead of bouncing back to the locked app
                     val home = Intent(Intent.ACTION_MAIN).apply {
                         addCategory(Intent.CATEGORY_HOME)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

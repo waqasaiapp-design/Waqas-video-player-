@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.waqasplayer.wqsvdp"
     minSdk = 24
     targetSdk = 37
-    versionCode = 7
-    versionName = "1.3.3"
+    versionCode = 11
+    versionName = "1.3.7"
 
     val rawUpdateRepo = (System.getenv("GITHUB_REPOSITORY") ?: "").trim()
     val safeUpdateRepo = if (Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$").matches(rawUpdateRepo)) {

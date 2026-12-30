@@ -77,6 +77,21 @@ class MediaFileInspectorTest {
         ts[376] = 0x47
         assertEquals("MPEG-TS", MediaFileInspector.detectContainerFromBytes(ts, ts.size))
 
+        val offsetTs = ByteArray(600)
+        offsetTs[24] = 0x47
+        offsetTs[24 + 188] = 0x47
+        offsetTs[24 + 376] = 0x47
+        assertEquals("MPEG-TS", MediaFileInspector.detectContainerFromBytes(offsetTs, offsetTs.size))
+
+        val mpegPs = byteArrayOf(0x00, 0x00, 0x01, 0xBA.toByte(), 0x44, 0x00)
+        assertEquals("MPEG-PS", MediaFileInspector.detectContainerFromBytes(mpegPs, mpegPs.size))
+
+        val rmvb = asciiBytes(".RMF\u0000\u0000\u0000\u0012")
+        assertEquals("RMVB", MediaFileInspector.detectContainerFromBytes(rmvb, rmvb.size))
+
+        val ogv = asciiBytes("OggS\u0000\u0002....theora")
+        assertEquals("OGV", MediaFileInspector.detectContainerFromBytes(ogv, ogv.size))
+
         val ogg = asciiBytes("OggS\u0000")
         assertEquals("OGG", MediaFileInspector.detectContainerFromBytes(ogg, ogg.size))
 

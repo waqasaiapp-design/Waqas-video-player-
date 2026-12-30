@@ -1,22 +1,31 @@
 package com.example
 
+import android.app.AppOpsManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Process
 import androidx.test.core.app.ApplicationProvider
 import com.example.security.AppLockManager
 import com.example.security.SecurityCrypto
 import com.example.security.SecurityPreferences
+import com.example.security.SecuritySettingsState
 import com.example.security.VaultMediaType
 import com.example.security.VaultRepository
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -27,6 +36,7 @@ import javax.crypto.SecretKey
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class SecurityCryptoAndVaultTest {
 
     private fun testAesKey(): SecretKey {
@@ -203,5 +213,118 @@ class SecurityCryptoAndVaultTest {
                 System.currentTimeMillis() + 5_000L
             )
         )
+    }
+
+    @Test
+    fun vaultRepository_resolvesCanonicalMediaStoreUrisAndRejectsUnresolvablePickerUris() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "vault_uri_test_${System.nanoTime()}").apply { mkdirs() }
+        val key = testAesKey()
+        val repo = VaultRepository(context, vaultRootOverride = tempRoot, keyProvider = { key })
+        try {
+            val canonicalPhoto = Uri.parse("content://media/external/images/media/42")
+            assertEquals(canonicalPhoto, repo.resolveDeletableMediaStoreUri(canonicalPhoto, VaultMediaType.PHOTO))
+
+            val canonicalVideo = Uri.parse("content://media/external_primary/video/media/99")
+            assertEquals(canonicalVideo, repo.resolveDeletableMediaStoreUri(canonicalVideo, VaultMediaType.VIDEO))
+
+            val fileUri = Uri.parse("file:///sdcard/DCIM/test.jpg")
+            assertNull(repo.resolveDeletableMediaStoreUri(fileUri, VaultMediaType.PHOTO))
+
+            val pickerUri = Uri.parse("content://media/picker/0/com.android.providers.media.photopicker/media/1234")
+            // Without a MediaStore row backing it in test, resolver must return null rather than crashing createDeleteRequest
+            assertNull(repo.resolveDeletableMediaStoreUri(pickerUri, VaultMediaType.PHOTO, "missing.jpg", 0L))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vaultRepository_detectsDuplicatesRejectsCorruptPhotoAndSupportsExportCopy() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "vault_import_test_${System.nanoTime()}").apply { mkdirs() }
+        val key = testAesKey()
+        val repo = VaultRepository(context, vaultRootOverride = tempRoot, keyProvider = { key })
+        try {
+            // Create a valid 2x2 PNG file
+            val bmp = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+            val validPngFile = File(tempRoot, "valid.png")
+            validPngFile.outputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            val validUri = Uri.fromFile(validPngFile)
+
+            // 1. First import succeeds and marks file:// as unresolved for auto-delete (never silent crash)
+            val first = repo.importMediaUris(listOf(validUri), VaultMediaType.PHOTO)
+            assertEquals(1, first.imported.size)
+            assertEquals(0, first.failedNames.size)
+            assertEquals(0, first.skippedDuplicates.size)
+            assertEquals(1, first.unresolvedOriginals.size)
+            assertTrue(first.originalUrisReadyToDelete.isEmpty())
+
+            // 2. Importing exact same photo again is detected as duplicate
+            val duplicate = repo.importMediaUris(listOf(validUri), VaultMediaType.PHOTO)
+            assertEquals(0, duplicate.imported.size)
+            assertEquals(1, duplicate.skippedDuplicates.size)
+            assertEquals(1, repo.entries.value.size)
+
+            // 3. Corrupted non-image bytes must fail verification and leave original untouched
+            val corruptFile = File(tempRoot, "corrupt.jpg").apply { writeBytes("NOT_A_REAL_IMAGE".toByteArray()) }
+            val corruptRes = repo.importMediaUris(listOf(Uri.fromFile(corruptFile)), VaultMediaType.PHOTO)
+            assertEquals(0, corruptRes.imported.size)
+            assertEquals(1, corruptRes.failedNames.size)
+            assertTrue(corruptFile.exists())
+
+            // 4. Export copy keeps encrypted entry in vault (removeFromVaultAfterRestore = false)
+            val entry = first.imported.first()
+            val exportResult = repo.restoreToGallery(entry, removeFromVaultAfterRestore = false)
+            assertTrue(exportResult.isSuccess)
+            assertEquals(1, repo.entries.value.size)
+            assertNotNull(repo.decryptPhotoBytes(entry).getOrNull())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appLockManager_enforcesAllPrerequisitesAndDiagnosesRestrictedSettings() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val completeSettings = SecuritySettingsState(
+            hasPin = true,
+            appLockServiceEnabled = true,
+            lockedAppPackages = setOf("com.whatsapp")
+        )
+
+        // True ONLY when every prerequisite + running service is verified
+        assertTrue(
+            AppLockManager.isEnforcementActive(
+                settings = completeSettings,
+                hasUsageAccess = true,
+                hasOverlayPermission = true,
+                serviceRunning = true
+            )
+        )
+        // Missing ANY single item must return false (never claim fake protection!)
+        assertFalse(AppLockManager.isEnforcementActive(completeSettings.copy(hasPin = false), true, true, true))
+        assertFalse(AppLockManager.isEnforcementActive(completeSettings.copy(appLockServiceEnabled = false), true, true, true))
+        assertFalse(AppLockManager.isEnforcementActive(completeSettings.copy(lockedAppPackages = emptySet()), true, true, true))
+        assertFalse(AppLockManager.isEnforcementActive(completeSettings, false, true, true))
+        assertFalse(AppLockManager.isEnforcementActive(completeSettings, true, false, true))
+        assertFalse(AppLockManager.isEnforcementActive(completeSettings, true, true, false))
+
+        // Explicitly simulate Usage Access denied on Android 16 (API 36) for a non-Play sideloaded install
+        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        Shadows.shadowOf(appOps).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            context.packageName,
+            AppOpsManager.MODE_IGNORED
+        )
+
+        val diag = AppLockManager.inspectUsageAccess(context, sdkIntOverride = 36)
+        assertFalse(diag.hasUsageAccess)
+        assertTrue(diag.isSideloaded)
+        assertTrue(diag.requiresRestrictedSettingsGuide)
+        assertTrue(diag.summaryMessage.contains("Allow restricted settings", ignoreCase = true))
     }
 }

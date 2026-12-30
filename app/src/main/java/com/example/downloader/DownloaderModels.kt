@@ -1,150 +1,175 @@
 package com.example.downloader
 
-enum class DownloaderPlatform(
-    val label: String,
-    val hostHints: List<String>,
-    val officialUrl: String,
-    val policyNote: String
-) {
-    YOUTUBE(
-        label = "YouTube",
-        hostHints = listOf("youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com", "youtube-nocookie.com"),
-        officialUrl = "https://www.youtube.com",
-        policyNote = "YouTube does not expose direct third-party MP4/WebM downloads under its Terms of Service and DRM. Public video details are checked via YouTube oEmbed; use offline downloads inside the official YouTube app, or paste an authorized direct MP4/WebM file URL you own."
-    ),
-    TIKTOK(
-        label = "TikTok",
-        hostHints = listOf(
-            "tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
-            "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com"
-        ),
-        officialUrl = "https://www.tiktok.com",
-        policyNote = "Share links (vt.tiktok.com, vm.tiktok.com, tiktok.com/@user/video/...) are resolved and checked via TikTok oEmbed and authorized public media headers. When a creator-authorized direct MP4 URL is provided, it downloads to Movies/WAQAS VIDEO DOWNLOADS. TikTok does not expose creator download permissions or direct MP4 URLs to third-party apps; use Save inside the official TikTok app when enabled by the creator."
-    ),
-    FACEBOOK(
-        label = "Facebook",
-        hostHints = listOf(
-            "facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com",
-            "fb.watch", "fb.com", "l.facebook.com", "lm.facebook.com", "fbcdn.net"
-        ),
-        officialUrl = "https://www.facebook.com",
-        policyNote = "Share links (fb.watch, facebook.com/share/r/, /reel/, /watch/) and l.facebook.com wrappers are resolved and inspected for authorized MP4 headers or publicly declared og:video URLs. Login-protected, private, or restricted videos are never bypassed; when an authorized direct MP4 URL is available, it downloads straight to Movies/WAQAS VIDEO DOWNLOADS."
-    ),
-    INSTAGRAM(
-        label = "Instagram",
-        hostHints = listOf("instagram.com", "www.instagram.com", "instagr.am"),
-        officialUrl = "https://www.instagram.com",
-        policyNote = "Instagram restricts unauthorized downloading of Reels, Stories, and posts. Redirects and authorized public media headers are checked; only direct authorized media URLs can be saved locally."
-    ),
-    DIRECT(
-        label = "Direct URL",
-        hostHints = emptyList(),
-        officialUrl = "",
-        policyNote = "Supports direct, authorized HTTP/HTTPS media links (MP4, WebM, MOV, MKV, M4V, 3GP, MP3, M4A, WAV, FLAC, OGG) with real progress, percentage, speed, pause/resume (byte ranges), retry, and MediaStore saving to Movies/WAQAS VIDEO DOWNLOADS."
-    )
+import com.example.data.db.DownloadEntity
+
+enum class DownloadPlatform(val displayName: String, val dbKey: String) {
+    TIKTOK("TikTok", "TIKTOK"),
+    FACEBOOK("Facebook", "FACEBOOK"),
+    INSTAGRAM_VIDEO("Instagram Video", "INSTAGRAM"),
+    YOUTUBE("YouTube", "YOUTUBE"),
+    INSTAGRAM_PHOTO("Instagram Photos", "INSTAGRAM_PHOTO"),
+    DIRECT_VIDEO("Direct Video URL", "DIRECT"),
+    DIRECT_IMAGE("Direct Image URL", "IMAGE_DIRECT"),
+    OTHER("Unknown Link", "OTHER");
+
+    companion object {
+        fun fromDbKey(key: String): DownloadPlatform {
+            return entries.firstOrNull { it.dbKey.equals(key, ignoreCase = true) } ?: OTHER
+        }
+    }
 }
 
-enum class LinkContentKind(val label: String) {
-    DIRECT_MEDIA("Direct Media File"),
-    FACEBOOK_REEL("Facebook Reel"),
-    FACEBOOK_VIDEO("Facebook Video"),
-    FACEBOOK_SHARE_LINK("Facebook Share Link"),
-    TIKTOK_VIDEO("TikTok Video"),
-    TIKTOK_PHOTO("TikTok Photo Post"),
-    TIKTOK_SHARE_LINK("TikTok Share Link"),
-    YOUTUBE_VIDEO("YouTube Video"),
-    INSTAGRAM_MEDIA("Instagram Post/Reel"),
-    STREAMING_MANIFEST("Streaming Manifest (HLS/DASH)"),
-    WEB_PAGE("Web Page"),
-    UNKNOWN("Unknown")
+enum class DownloadStatus(val dbKey: String) {
+    QUEUED("QUEUED"),
+    DOWNLOADING("DOWNLOADING"),
+    PAUSED("PAUSED"),
+    COMPLETED("COMPLETED"),
+    FAILED("FAILED"),
+    CANCELLED("CANCELLED");
+
+    companion object {
+        fun fromDbKey(key: String): DownloadStatus {
+            return entries.firstOrNull { it.dbKey.equals(key, ignoreCase = true) } ?: FAILED
+        }
+    }
 }
 
-enum class DownloaderTab {
-    HOME,
-    ACTIVE,
-    COMPLETED,
-    HISTORY,
-    SETTINGS
+enum class DownloadMediaKind {
+    VIDEO,
+    IMAGE,
+    UNSUPPORTED
 }
 
-enum class DownloadSaveLocation(val label: String, val subFolder: String) {
-    MOVIES("Movies / WAQAS VIDEO DOWNLOADS", "WAQAS VIDEO DOWNLOADS"),
-    DOWNLOADS("Downloads / WAQAS VIDEO DOWNLOADS", "WAQAS VIDEO DOWNLOADS")
+enum class DownloaderTab(val label: String) {
+    HOME("Home"),
+    ACTIVE("Active"),
+    VIDEOS("Videos"),
+    PHOTOS("IG Photos"),
+    HISTORY("History"),
+    SETTINGS("Settings")
 }
 
-enum class DownloadStatus {
-    QUEUED,
-    DOWNLOADING,
-    PAUSED,
-    COMPLETED,
-    FAILED,
-    CANCELLED
-}
+data class LinkInspectionResult(
+    val inputUrl: String,
+    val resolvedUrl: String,
+    val platform: DownloadPlatform,
+    val mediaKind: DownloadMediaKind,
+    val canDownloadDirectly: Boolean,
+    val title: String,
+    val author: String = "",
+    val fileName: String = "",
+    val mimeType: String = "",
+    val formatLabel: String = "",
+    val resolutionLabel: String = "",
+    val contentLengthBytes: Long = -1L,
+    val supportsRangeResume: Boolean = false,
+    val thumbnailUrl: String? = null,
+    val statusTitle: String,
+    val message: String,
+    val officialAppPackage: String? = null,
+    val officialAppLabel: String? = null
+)
 
-data class DownloadFormatOption(
+data class DownloaderSettings(
+    val wifiOnly: Boolean = false,
+    val notificationsEnabled: Boolean = true,
+    val autoRefreshGallery: Boolean = true,
+    val maxConcurrentDownloads: Int = 2
+)
+
+data class DownloadRecord(
     val id: String,
-    val url: String,
-    val label: String,
-    val resolutionLabel: String,
-    val formatLabel: String,
+    val sourceUrl: String,
+    val originalPageUrl: String,
+    val platform: DownloadPlatform,
+    val fileName: String,
     val mimeType: String,
-    val isAudioOnly: Boolean,
-    val sizeBytes: Long,
-    val supportsRangeResume: Boolean
-)
+    val formatLabel: String,
+    val qualityLabel: String,
+    val isImage: Boolean,
+    val saveLocation: String, // MOVIES or PICTURES
+    val totalBytes: Long,
+    val downloadedBytes: Long,
+    val supportsRangeResume: Boolean,
+    val status: DownloadStatus,
+    val speedBytesPerSec: Long,
+    val etaSeconds: Long,
+    val savedUriString: String,
+    val savedAbsolutePath: String,
+    val errorMessage: String?,
+    val createdAtMs: Long,
+    val updatedAtMs: Long
+) {
+    val progressFraction: Float
+        get() = if (totalBytes > 0L) {
+            (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else if (status == DownloadStatus.COMPLETED) {
+            1f
+        } else {
+            0f
+        }
 
-sealed class LinkInspectionResult {
-    data class Downloadable(
-        val platform: DownloaderPlatform,
-        val originalUrl: String,
-        val resolvedUrl: String = originalUrl,
-        val suggestedFileName: String,
-        val options: List<DownloadFormatOption>,
-        val title: String? = null,
-        val authorName: String? = null,
-        val thumbnailUrl: String? = null,
-        val contentKind: LinkContentKind = LinkContentKind.DIRECT_MEDIA,
-        val httpStatus: Int? = null,
-        val contentType: String = "",
-        val redirectHops: Int = 0
-    ) : LinkInspectionResult()
+    val progressPercent: Int
+        get() = (progressFraction * 100f).toInt().coerceIn(0, 100)
 
-    data class RestrictedByPlatform(
-        val platform: DownloaderPlatform,
-        val originalUrl: String,
-        val resolvedUrl: String = originalUrl,
-        val reason: String,
-        val title: String? = null,
-        val authorName: String? = null,
-        val thumbnailUrl: String? = null,
-        val httpStatus: Int? = null,
-        val isVerifiedAvailable: Boolean = false,
-        val contentKind: LinkContentKind = LinkContentKind.WEB_PAGE,
-        val contentType: String = "",
-        val loginRequired: Boolean = false,
-        val redirectHops: Int = 0,
-        val diagnostics: String = ""
-    ) : LinkInspectionResult()
-
-    data class Error(
-        val originalUrl: String,
-        val message: String,
-        val httpStatus: Int? = null,
-        val resolvedUrl: String = originalUrl,
-        val contentKind: LinkContentKind = LinkContentKind.UNKNOWN
-    ) : LinkInspectionResult()
+    val isActive: Boolean
+        get() = status == DownloadStatus.QUEUED ||
+            status == DownloadStatus.DOWNLOADING ||
+            status == DownloadStatus.PAUSED
 }
 
-data class DownloadSettings(
-    val defaultLocation: DownloadSaveLocation = DownloadSaveLocation.MOVIES,
-    val maxConcurrentDownloads: Int = 2,
-    val wifiOnlyHint: Boolean = false,
-    val autoScanToLibrary: Boolean = true
+fun DownloadEntity.toRecord(): DownloadRecord = DownloadRecord(
+    id = id,
+    sourceUrl = sourceUrl,
+    originalPageUrl = originalPageUrl,
+    platform = DownloadPlatform.fromDbKey(platform),
+    fileName = fileName,
+    mimeType = mimeType,
+    formatLabel = formatLabel,
+    qualityLabel = qualityLabel,
+    isImage = mimeType.startsWith("image/", ignoreCase = true) ||
+        saveLocation.equals("PICTURES", ignoreCase = true) ||
+        platform.equals("INSTAGRAM_PHOTO", ignoreCase = true) ||
+        platform.equals("IMAGE_DIRECT", ignoreCase = true),
+    saveLocation = saveLocation,
+    totalBytes = totalBytes,
+    downloadedBytes = downloadedBytes,
+    supportsRangeResume = supportsRangeResume,
+    status = DownloadStatus.fromDbKey(status),
+    speedBytesPerSec = speedBytesPerSec,
+    etaSeconds = etaSeconds,
+    savedUriString = savedUriString,
+    savedAbsolutePath = savedAbsolutePath,
+    errorMessage = errorMessage,
+    createdAtMs = createdAtMs,
+    updatedAtMs = updatedAtMs
 )
 
-data class StorageStatus(
-    val freeBytes: Long = 0L,
-    val totalBytes: Long = 0L
-) {
-    val hasLowSpace: Boolean get() = freeBytes in 1L..(100L * 1024L * 1024L)
+fun formatByteSize(bytes: Long): String {
+    if (bytes <= 0L) return "Unknown"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format(java.util.Locale.US, "%.2f GB", bytes / gb)
+        bytes >= mb -> String.format(java.util.Locale.US, "%.1f MB", bytes / mb)
+        bytes >= kb -> String.format(java.util.Locale.US, "%.0f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}
+
+fun formatSpeed(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return ""
+    return "${formatByteSize(bytesPerSec)}/s"
+}
+
+fun formatEta(seconds: Long): String {
+    if (seconds < 0L) return ""
+    val m = seconds / 60L
+    val s = seconds % 60L
+    return when {
+        m >= 60L -> "${m / 60L}h ${m % 60L}m left"
+        m > 0L -> "${m}m ${s}s left"
+        else -> "${s}s left"
+    }
 }

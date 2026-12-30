@@ -168,7 +168,7 @@ jobs:
       - name: Upload waqas-player-debug.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: waqas-player-debug.apk
+          name: waqas-player-debug
           path: build/artifact/waqas-player-debug.apk
           if-no-files-found: error
           retention-days: 30

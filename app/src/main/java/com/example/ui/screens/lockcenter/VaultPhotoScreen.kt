@@ -32,8 +32,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -42,6 +44,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -86,6 +90,7 @@ fun VaultPhotoScreen(
     vaultRepository: VaultRepository,
     onImportPhotos: (List<android.net.Uri>) -> Unit,
     onRestorePhoto: (VaultEntry) -> Unit,
+    onExportPhotoCopy: (VaultEntry) -> Unit,
     onDeletePhoto: (VaultEntry) -> Unit,
     onBack: () -> Unit
 ) {
@@ -260,23 +265,37 @@ fun VaultPhotoScreen(
         AlertDialog(
             onDismissRequest = { restoreConfirmEntry = null },
             containerColor = SlateContainer,
-            title = { Text("Restore Photo to Gallery?") },
+            title = { Text("Restore or Export Photo?") },
             text = {
-                Text(
-                    "\"${entry.originalName}\" will be decrypted and saved to Pictures/WAQAS RESTORED, then removed from the vault.",
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Choose how to save \"${entry.originalName}\" to Pictures/WAQAS RESTORED:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onExportPhotoCopy(entry)
+                            restoreConfirmEntry = null
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("photo_vault_export_copy_btn")
+                    ) {
+                        Text("Export Copy (Keep Locked in Vault)")
+                    }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { restoreConfirmEntry = null }) { Text("Cancel") }
             },
             confirmButton = {
-                Button(onClick = {
-                    onRestorePhoto(entry)
-                    restoreConfirmEntry = null
-                    viewingIndex = null
-                }) {
-                    Text("Restore")
+                Button(
+                    onClick = {
+                        onRestorePhoto(entry)
+                        restoreConfirmEntry = null
+                        viewingIndex = null
+                    },
+                    modifier = Modifier.testTag("photo_vault_restore_move_btn")
+                ) {
+                    Text("Restore & Unlock")
                 }
             }
         )
@@ -311,24 +330,49 @@ fun VaultPhotoScreen(
     }
 }
 
+private sealed class VaultBitmapState {
+    data object Loading : VaultBitmapState()
+    data class Loaded(val bitmap: ImageBitmap) : VaultBitmapState()
+    data class Error(val message: String) : VaultBitmapState()
+}
+
+private suspend fun loadSampledVaultBitmap(
+    vaultRepository: VaultRepository,
+    entry: VaultEntry,
+    maxDimensionPx: Int
+): VaultBitmapState = withContext(Dispatchers.IO) {
+    val result = vaultRepository.decryptPhotoBytes(entry)
+    val bytes = result.getOrElse {
+        return@withContext VaultBitmapState.Error(it.message ?: "Unable to decrypt photo.")
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        return@withContext VaultBitmapState.Error("Photo data could not be decoded.")
+    }
+    var sample = 1
+    while (bounds.outWidth / sample > maxDimensionPx || bounds.outHeight / sample > maxDimensionPx) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val decoded = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
+    if (decoded != null) {
+        VaultBitmapState.Loaded(decoded.asImageBitmap())
+    } else {
+        VaultBitmapState.Error("Not enough memory to render photo.")
+    }
+}
+
 @Composable
 private fun VaultPhotoThumbnailTile(
     entry: VaultEntry,
     vaultRepository: VaultRepository,
     onClick: () -> Unit
 ) {
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, entry.id) {
-        value = withContext(Dispatchers.IO) {
-            val bytes = vaultRepository.decryptPhotoBytes(entry).getOrNull() ?: return@withContext null
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            var sample = 1
-            while (bounds.outWidth / sample > 480 || bounds.outHeight / sample > 480) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
-        }
+    var retryKey by remember(entry.id) { mutableIntStateOf(0) }
+    val state by produceState<VaultBitmapState>(initialValue = VaultBitmapState.Loading, entry.id, retryKey) {
+        value = VaultBitmapState.Loading
+        value = loadSampledVaultBitmap(vaultRepository, entry, maxDimensionPx = 480)
     }
 
     Box(
@@ -337,23 +381,47 @@ private fun VaultPhotoThumbnailTile(
             .clip(RoundedCornerShape(12.dp))
             .background(SlateContainer)
             .border(1.dp, SlateOutline.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .clickable {
+                if (state is VaultBitmapState.Error) retryKey++ else onClick()
+            }
     ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!,
-                contentDescription = entry.originalName,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            CircularProgressIndicator(
-                color = ElectricCyan,
-                strokeWidth = 2.dp,
-                modifier = Modifier
-                    .size(22.dp)
-                    .align(Alignment.Center)
-            )
+        when (val s = state) {
+            is VaultBitmapState.Loaded -> {
+                Image(
+                    bitmap = s.bitmap,
+                    contentDescription = entry.originalName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            is VaultBitmapState.Error -> {
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.BrokenImage,
+                        contentDescription = "Tap to retry",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = "Retry",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ErrorRed
+                    )
+                }
+            }
+            VaultBitmapState.Loading -> {
+                CircularProgressIndicator(
+                    color = ElectricCyan,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .size(22.dp)
+                        .align(Alignment.Center)
+                )
+            }
         }
         Surface(
             color = Color.Black.copy(alpha = 0.6f),
@@ -379,11 +447,10 @@ private fun SecureDecryptedZoomablePhoto(
     entry: VaultEntry,
     vaultRepository: VaultRepository
 ) {
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, entry.id) {
-        value = withContext(Dispatchers.IO) {
-            val bytes = vaultRepository.decryptPhotoBytes(entry).getOrNull() ?: return@withContext null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-        }
+    var retryKey by remember(entry.id) { mutableIntStateOf(0) }
+    val state by produceState<VaultBitmapState>(initialValue = VaultBitmapState.Loading, entry.id, retryKey) {
+        value = VaultBitmapState.Loading
+        value = loadSampledVaultBitmap(vaultRepository, entry, maxDimensionPx = 2048)
     }
     var scale by remember(entry.id) { mutableFloatStateOf(1f) }
     var offset by remember(entry.id) { mutableStateOf(Offset.Zero) }
@@ -412,22 +479,50 @@ private fun SecureDecryptedZoomablePhoto(
             },
         contentAlignment = Alignment.Center
     ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!,
-                contentDescription = entry.originalName,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(
-                        scaleX = scale,
-                        scaleY = scale,
-                        translationX = offset.x,
-                        translationY = offset.y
+        when (val s = state) {
+            is VaultBitmapState.Loaded -> {
+                Image(
+                    bitmap = s.bitmap,
+                    contentDescription = entry.originalName,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        )
+                )
+            }
+            is VaultBitmapState.Error -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(24.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.BrokenImage,
+                        contentDescription = null,
+                        tint = ErrorRed,
+                        modifier = Modifier.size(44.dp)
                     )
-            )
-        } else {
-            CircularProgressIndicator(color = ElectricCyan)
+                    Text(
+                        text = s.message,
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center
+                    )
+                    OutlinedButton(onClick = { retryKey++ }) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Retry")
+                    }
+                }
+            }
+            VaultBitmapState.Loading -> {
+                CircularProgressIndicator(color = ElectricCyan)
+            }
         }
     }
 }

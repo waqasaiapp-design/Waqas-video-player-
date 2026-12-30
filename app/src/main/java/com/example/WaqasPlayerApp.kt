@@ -27,6 +27,14 @@ class AppContainer(context: Application) {
     val vaultRepository: com.example.security.VaultRepository =
         com.example.security.VaultRepository(context)
     val appDao = database.appDao()
+    val downloaderPreferences: com.example.downloader.DownloaderPreferences =
+        com.example.downloader.DownloaderPreferences(context)
+    val mediaDownloadEngine: com.example.downloader.MediaDownloadEngine =
+        com.example.downloader.MediaDownloadEngine(
+            context = context,
+            dao = appDao,
+            preferences = downloaderPreferences
+        )
 }
 
 class WaqasPlayerApp : Application(), ImageLoaderFactory {

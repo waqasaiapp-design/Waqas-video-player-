@@ -60,7 +60,62 @@ object AppLockManager {
         return runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
     }
 
-    fun openUsageAccessSettings(context: Context) {
+    /**
+     * Checks installer source + Android version to honestly diagnose why Usage Access may show
+     * "App was denied access" (Enhanced Confirmation Mode / Restricted Settings for sideloaded APKs
+     * on Android 13–16).
+     */
+    fun inspectUsageAccess(context: Context, sdkIntOverride: Int = Build.VERSION.SDK_INT): UsageAccessDiagnostic {
+        val usage = hasUsageStatsPermission(context)
+        val overlay = hasOverlayPermission(context)
+        val installerPkg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getInstallerPackageName(context.packageName)
+            }
+        }.getOrNull()
+        val isPlayStoreInstall = installerPkg == "com.android.vending"
+        val isSideloaded = !isPlayStoreInstall
+        val requiresRestrictedGuide = !usage && sdkIntOverride >= Build.VERSION_CODES.TIRAMISU && isSideloaded
+        val summary = when {
+            usage && overlay -> "All App Lock permissions are granted."
+            usage && !overlay -> "Usage Access granted. Enable Display Over Other Apps for reliable locking on Android 10–16."
+            requiresRestrictedGuide ->
+                "On Android 13–16, APKs installed outside Google Play may show \"App was denied access\". " +
+                    "Open App Info → ⋮ menu → Allow restricted settings, then enable Usage Access."
+            else -> "Grant Usage Access so WAQAS can detect when locked apps open."
+        }
+        return UsageAccessDiagnostic(
+            hasUsageAccess = usage,
+            hasOverlayPermission = overlay,
+            isSideloaded = isSideloaded,
+            installerPackage = installerPkg,
+            sdkInt = sdkIntOverride,
+            requiresRestrictedSettingsGuide = requiresRestrictedGuide,
+            summaryMessage = summary
+        )
+    }
+
+    /**
+     * Pure helper returning true ONLY when every prerequisite for real App Lock enforcement is verified.
+     */
+    fun isEnforcementActive(
+        settings: SecuritySettingsState,
+        hasUsageAccess: Boolean,
+        hasOverlayPermission: Boolean,
+        serviceRunning: Boolean
+    ): Boolean {
+        return settings.hasPin &&
+            settings.appLockServiceEnabled &&
+            settings.lockedAppPackages.isNotEmpty() &&
+            hasUsageAccess &&
+            hasOverlayPermission &&
+            serviceRunning
+    }
+
+    fun openUsageAccessSettings(context: Context): Boolean {
         grantSettingsGracePeriod()
         val specific = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
             data = Uri.parse("package:${context.packageName}")
@@ -69,11 +124,26 @@ object AppLockManager {
         val generic = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(specific) }
-            .onFailure { runCatching { context.startActivity(generic) } }
+        return runCatching { context.startActivity(specific); true }
+            .getOrElse { runCatching { context.startActivity(generic); true }.getOrDefault(false) }
     }
 
-    fun openOverlaySettings(context: Context) {
+    /**
+     * Opens this app's Android App Info screen so the user can tap ⋮ → "Allow restricted settings"
+     * on Android 13–16 for sideloaded builds.
+     */
+    fun openAppInfoSettings(context: Context): Boolean {
+        grantSettingsGracePeriod(durationMs = 45_000L)
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(intent); true }.getOrDefault(false)
+    }
+
+    fun openOverlaySettings(context: Context): Boolean {
         grantSettingsGracePeriod()
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -81,7 +151,7 @@ object AppLockManager {
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        return runCatching { context.startActivity(intent); true }.getOrDefault(false)
     }
 
     fun grantSettingsGracePeriod(durationMs: Long = 20_000L) {
@@ -158,7 +228,7 @@ object AppLockManager {
         }.getOrNull()
     }
 
-    fun queryLatestForegroundPackage(context: Context, lookbackMs: Long = 10_000L): String? {
+    fun queryLatestForegroundPackage(context: Context, lookbackMs: Long = 30_000L): String? {
         if (!hasUsageStatsPermission(context)) return null
         return runCatching {
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager

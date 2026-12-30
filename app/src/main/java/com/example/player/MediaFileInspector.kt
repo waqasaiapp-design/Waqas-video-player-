@@ -82,7 +82,9 @@ data class MediaInspectionReport(
  */
 object MediaFileInspector {
 
-    private val libVlcPreferredContainers = setOf("AVI", "FLV", "WMV/ASF", "MPEG-TS", "RMVB", "VOB")
+    private val libVlcPreferredContainers = setOf(
+        "AVI", "FLV", "WMV/ASF", "MPEG-TS", "MPEG-PS", "RMVB", "VOB", "OGV", "DIVX"
+    )
     private val media3WeakVideoMimes = setOf(
         "video/mp4v-es",
         "video/x-ms-wmv",
@@ -175,7 +177,31 @@ object MediaFileInspector {
         if (len >= 377 && header[0] == 0x47.toByte() && header[188] == 0x47.toByte() && header[376] == 0x47.toByte()) {
             return "MPEG-TS"
         }
-        if (len >= 4 && matchesAscii(header, 0, "OggS")) return "OGG"
+        // Offset MPEG-TS sync check (some broadcast captures have leading padding before first 0x47)
+        if (len >= 564) {
+            for (offset in 1..187) {
+                if (header[offset] == 0x47.toByte() &&
+                    offset + 376 < len &&
+                    header[offset + 188] == 0x47.toByte() &&
+                    header[offset + 376] == 0x47.toByte()
+                ) {
+                    return "MPEG-TS"
+                }
+            }
+        }
+        // MPEG-PS (.mpg / .mpeg / .vob) pack start code 00 00 01 BA or sequence header 00 00 01 B3
+        if (len >= 4 && header[0] == 0x00.toByte() && header[1] == 0x00.toByte() &&
+            header[2] == 0x01.toByte() &&
+            (header[3] == 0xBA.toByte() || header[3] == 0xB3.toByte())
+        ) {
+            return "MPEG-PS"
+        }
+        // RealMedia / RMVB
+        if (len >= 4 && matchesAscii(header, 0, ".RMF")) return "RMVB"
+        if (len >= 4 && matchesAscii(header, 0, "OggS")) {
+            val asText = String(header, 0, len.coerceAtMost(96), Charsets.ISO_8859_1).lowercase(Locale.US)
+            return if (asText.contains("theora") || asText.contains("dirac")) "OGV" else "OGG"
+        }
         if (len >= 3 && matchesAscii(header, 0, "ID3")) return "MP3"
         if (len >= 4 && matchesAscii(header, 0, "fLaC")) return "FLAC"
         if (len >= 12 && matchesAscii(header, 0, "RIFF") && matchesAscii(header, 8, "WAVE")) return "WAV"
@@ -213,12 +239,37 @@ object MediaFileInspector {
         }
     }
 
-    private fun isDecoderAvailableForMime(mimeType: String): Boolean {
+    private fun isDecoderAvailableForFormat(
+        mimeType: String,
+        width: Int = 0,
+        height: Int = 0,
+        profile: Int = -1
+    ): Boolean {
         if (mimeType.isBlank()) return true
         return runCatching {
             val list = MediaCodecList(MediaCodecList.ALL_CODECS)
-            list.codecInfos.any { info ->
+            val matchingDecoders = list.codecInfos.filter { info ->
                 !info.isEncoder && info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+            }
+            if (matchingDecoders.isEmpty()) return@runCatching false
+
+            // Check resolution and profile against actual device codec capabilities
+            matchingDecoders.any { info ->
+                runCatching {
+                    val caps = info.getCapabilitiesForType(mimeType)
+                    val sizeOk = if (width > 0 && height > 0) {
+                        val vCaps = caps.videoCapabilities
+                        vCaps == null || vCaps.isSizeSupported(width, height) || vCaps.isSizeSupported(height, width)
+                    } else {
+                        true
+                    }
+                    val profileOk = if (profile > 0 && caps.profileLevels.isNotEmpty()) {
+                        caps.profileLevels.any { it.profile == profile }
+                    } else {
+                        true
+                    }
+                    sizeOk && profileOk
+                }.getOrDefault(false)
             }
         }.getOrDefault(true)
     }
@@ -414,7 +465,7 @@ object MediaFileInspector {
                         val bitrate = if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
                             runCatching { fmt.getInteger(MediaFormat.KEY_BIT_RATE) }.getOrDefault(0)
                         } else 0
-                        val supported = isDecoderAvailableForMime(mime) &&
+                        val supported = isDecoderAvailableForFormat(mime, w, h, profile) &&
                             mime.lowercase(Locale.US) !in media3WeakVideoMimes
                         videoTracks.add(
                             InspectedVideoTrack(
@@ -436,7 +487,7 @@ object MediaFileInspector {
                         val br = if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
                             runCatching { fmt.getInteger(MediaFormat.KEY_BIT_RATE) }.getOrDefault(0)
                         } else 0
-                        val supported = isDecoderAvailableForMime(mime) &&
+                        val supported = isDecoderAvailableForFormat(mime) &&
                             mime.lowercase(Locale.US) !in media3WeakAudioMimes
                         audioTracks.add(
                             InspectedAudioTrack(

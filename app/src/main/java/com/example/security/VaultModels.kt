@@ -33,7 +33,19 @@ data class VaultImportProgress(
 data class VaultImportResult(
     val imported: List<VaultEntry>,
     val failedNames: List<String>,
-    val originalUrisReadyToDelete: List<String>
+    val originalUrisReadyToDelete: List<String>,
+    val skippedDuplicates: List<String> = emptyList(),
+    val unresolvedOriginals: List<String> = emptyList()
+)
+
+data class UsageAccessDiagnostic(
+    val hasUsageAccess: Boolean = false,
+    val hasOverlayPermission: Boolean = false,
+    val isSideloaded: Boolean = false,
+    val installerPackage: String? = null,
+    val sdkInt: Int = 0,
+    val requiresRestrictedSettingsGuide: Boolean = false,
+    val summaryMessage: String = ""
 )
 
 enum class RelockTimeoutOption(val seconds: Int, val label: String) {

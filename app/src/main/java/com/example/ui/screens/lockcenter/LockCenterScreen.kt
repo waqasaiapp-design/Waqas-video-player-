@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.MediaItemModel
+import com.example.security.AppLockManager
 import com.example.security.BiometricAuthHelper
 import com.example.security.LockCenterSubScreen
 import com.example.security.LockCenterViewModel
@@ -323,17 +324,26 @@ fun LockCenterScreen(
 
                         // 3. App Lock
                         item {
+                            val appLockActive = AppLockManager.isEnforcementActive(
+                                settings = settings,
+                                hasUsageAccess = ui.hasUsageAccess,
+                                hasOverlayPermission = ui.hasOverlayPermission,
+                                serviceRunning = ui.isAppLockServiceRunning
+                            )
+                            val appLockBadge = when {
+                                appLockActive -> "Active • ${settings.lockedAppPackages.size} locked"
+                                settings.appLockServiceEnabled && !ui.hasUsageAccess -> "Permission blocked • Tap to fix"
+                                settings.appLockServiceEnabled && !ui.hasOverlayPermission -> "Overlay needed • Tap to fix"
+                                settings.lockedAppPackages.isEmpty() -> "No apps selected"
+                                else -> "Setup required • ${settings.lockedAppPackages.size} selected"
+                            }
                             LockCenterFeatureCard(
                                 title = "App Lock",
                                 subtitle = "Protect WhatsApp, Facebook, Instagram, Gallery & more",
-                                badgeText = if (settings.appLockServiceEnabled && ui.hasUsageAccess) {
-                                    "Active • ${settings.lockedAppPackages.size} locked"
-                                } else {
-                                    "Setup required • ${settings.lockedAppPackages.size} selected"
-                                },
+                                badgeText = appLockBadge,
                                 icon = Icons.Rounded.Apps,
                                 accentColor = ElectricCyan,
-                                badgePositive = settings.appLockServiceEnabled && ui.hasUsageAccess,
+                                badgePositive = appLockActive,
                                 onClick = { lockViewModel.navigateTo(LockCenterSubScreen.APP_LOCK) },
                                 modifier = Modifier.testTag("lock_card_applock")
                             )
@@ -386,6 +396,7 @@ fun LockCenterScreen(
                     vaultRepository = lockViewModel.vaultRepository,
                     onImportPhotos = { uris -> lockViewModel.importMedia(uris, VaultMediaType.PHOTO) },
                     onRestorePhoto = { lockViewModel.restoreVaultEntry(it) },
+                    onExportPhotoCopy = { lockViewModel.exportVaultEntryCopy(it) },
                     onDeletePhoto = { lockViewModel.deleteVaultEntry(it) },
                     onBack = { lockViewModel.navigateBackToHub() }
                 )
@@ -399,6 +410,7 @@ fun LockCenterScreen(
                     onImportVideos = { uris -> lockViewModel.importMedia(uris, VaultMediaType.VIDEO) },
                     onPlayDecryptedVideo = { model -> onPlayVideo(model, listOf(model)) },
                     onRestoreVaultVideo = { lockViewModel.restoreVaultEntry(it) },
+                    onExportVideoCopy = { lockViewModel.exportVaultEntryCopy(it) },
                     onDeleteVaultVideo = { lockViewModel.deleteVaultEntry(it) },
                     onPlayLegacyVideo = onPlayVideo,
                     onRestoreLegacyVideo = onRestoreLegacyVideo,
@@ -421,6 +433,8 @@ fun LockCenterScreen(
                     isLoading = ui.isLoadingApps,
                     hasUsageAccess = ui.hasUsageAccess,
                     hasOverlayPermission = ui.hasOverlayPermission,
+                    usageDiagnostic = ui.usageDiagnostic,
+                    isServiceRunning = ui.isAppLockServiceRunning,
                     onToggleServiceEnabled = { lockViewModel.setAppLockServiceEnabled(it) },
                     onToggleAppLocked = { pkg, locked -> lockViewModel.toggleLockedApp(pkg, locked) },
                     onRefreshPermissions = {
@@ -499,13 +513,20 @@ fun LockCenterScreen(
 
     // Safe original deletion confirmation dialog (never delete originals silently!)
     if (ui.pendingOriginalDeleteUris.isNotEmpty()) {
+        val unresolvedCount = ui.pendingUnresolvedOriginalNames.size
         AlertDialog(
             onDismissRequest = { lockViewModel.clearPendingOriginalDeletes() },
             containerColor = SlateContainer,
             title = { Text("Remove Original Copies?") },
             text = {
                 Text(
-                    "Your ${ui.pendingOriginalDeleteUris.size} imported file(s) have been encrypted with AES-256-GCM and verified by SHA-256 checksum.\n\nWould you like Android to ask permission to remove the original unencrypted copies from your public gallery so they stay hidden?",
+                    buildString {
+                        append("Your ${ui.pendingOriginalDeleteUris.size} imported file(s) have been encrypted with AES-256-GCM and verified by SHA-256 checksum.\n\n")
+                        append("Would you like Android to ask your permission to remove the original unencrypted copies from your public gallery so they stay hidden?")
+                        if (unresolvedCount > 0) {
+                            append("\n\nNote: $unresolvedCount file(s) could not be linked to a local Gallery item (e.g., cloud photo) and must be removed manually if needed.")
+                        }
+                    },
                     style = MaterialTheme.typography.bodySmall
                 )
             },

@@ -8,6 +8,7 @@
     <string name="nav_videos">Videos</string>
     <string name="nav_folders">Folders</string>
     <string name="nav_music">Music</string>
+    <string name="nav_downloads">Downloads</string>
     <string name="nav_private">Lock Center</string>
     <string name="nav_settings">Settings</string>
 
@@ -226,12 +227,6 @@
     <string name="share_apps">SHARE APPS</string>
     <string name="share_phone_clone">PHONE CLONE</string>
     <string name="share_history">HISTORY</string>
-
-    <!-- Video Downloader -->
-    <string name="nav_downloader">Download</string>
-    <string name="downloader_title">Video Downloader</string>
-    <string name="dl_paste_hint">Paste Video Link</string>
-    <string name="dl_button">Check &amp; Download</string>
 
     <!-- Camera Video Recorder -->
     <string name="nav_camera">Camera</string>

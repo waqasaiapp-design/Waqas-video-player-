@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -78,6 +79,7 @@ fun VaultVideoScreen(
     onImportVideos: (List<Uri>) -> Unit,
     onPlayDecryptedVideo: (MediaItemModel) -> Unit,
     onRestoreVaultVideo: (VaultEntry) -> Unit,
+    onExportVideoCopy: (VaultEntry) -> Unit,
     onDeleteVaultVideo: (VaultEntry) -> Unit,
     onPlayLegacyVideo: (MediaItemModel, List<MediaItemModel>) -> Unit,
     onRestoreLegacyVideo: (MediaItemModel) -> Unit,
@@ -362,19 +364,33 @@ fun VaultVideoScreen(
         AlertDialog(
             onDismissRequest = { restoreConfirm = null },
             containerColor = SlateContainer,
-            title = { Text("Restore Video to Gallery?") },
+            title = { Text("Restore or Export Video?") },
             text = {
-                Text(
-                    "\"${entry.originalName}\" will be decrypted to Movies/WAQAS RESTORED and removed from the vault after checksum verification.",
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Choose how to save \"${entry.originalName}\" to Movies/WAQAS RESTORED:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onExportVideoCopy(entry)
+                            restoreConfirm = null
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("video_vault_export_copy_btn")
+                    ) {
+                        Text("Export Copy (Keep Locked in Vault)")
+                    }
+                }
             },
             dismissButton = { TextButton(onClick = { restoreConfirm = null }) { Text("Cancel") } },
             confirmButton = {
-                Button(onClick = {
-                    onRestoreVaultVideo(entry)
-                    restoreConfirm = null
-                }) { Text("Restore") }
+                Button(
+                    onClick = {
+                        onRestoreVaultVideo(entry)
+                        restoreConfirm = null
+                    },
+                    modifier = Modifier.testTag("video_vault_restore_move_btn")
+                ) { Text("Restore & Unlock") }
             }
         )
     }
