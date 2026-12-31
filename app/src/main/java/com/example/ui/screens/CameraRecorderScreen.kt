@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.camera.view.PreviewView
@@ -33,17 +36,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -61,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +86,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.example.R
@@ -100,7 +109,8 @@ fun CameraRecorderScreen(
     recordings: List<RecordedMediaItem>,
     onClose: () -> Unit,
     onRequestPermissions: () -> Unit,
-    onAttachPreview: (androidx.lifecycle.LifecycleOwner, PreviewView) -> Unit,
+    onAttachPreview: (LifecycleOwner, PreviewView) -> Unit,
+    onPreviewStreamStateChanged: (Boolean) -> Unit = {},
     onPreviewStopped: () -> Unit,
     onStartRecording: () -> Unit,
     onPauseOrResume: () -> Unit,
@@ -140,10 +150,11 @@ fun CameraRecorderScreen(
     BackHandler { onClose() }
 
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var retryKey by remember { mutableIntStateOf(0) }
 
-    // Auto-dismiss transient notices after 4 seconds
-    LaunchedEffect(uiState.noticeMessage, uiState.errorMessage) {
-        if (uiState.noticeMessage != null || uiState.errorMessage != null) {
+    // Auto-dismiss transient notices after 4 seconds (keep fatal camera errors visible until dismissed/retried)
+    LaunchedEffect(uiState.noticeMessage) {
+        if (uiState.noticeMessage != null) {
             delay(4000)
             onClearMessages()
         }
@@ -159,7 +170,6 @@ fun CameraRecorderScreen(
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Properly create PreviewView inside AndroidView factory to stay safe with Compose LocalContext
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -167,10 +177,76 @@ fun CameraRecorderScreen(
     ) {
         CameraPreviewHost(
             lifecycleOwner = lifecycleOwner,
+            retryKey = retryKey,
             onAttach = onAttachPreview,
+            onStreamStateChanged = onPreviewStreamStateChanged,
             onStop = onPreviewStopped,
             modifier = Modifier.fillMaxSize()
         )
+
+        // Loading / Error state overlay so the screen is never a silent unexplained black frame
+        if (!uiState.isPreviewStreaming && uiState.errorMessage != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xD90A0F1A))
+                    .padding(horizontal = 32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = Color(0xFFFF6E6E),
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = uiState.errorMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Button(
+                        onClick = {
+                            onClearMessages()
+                            retryKey++
+                        },
+                        modifier = Modifier.testTag("camera_retry_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.action_retry))
+                    }
+                }
+            }
+        } else if (uiState.isInitializingPreview && !uiState.isPreviewStreaming) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.5f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        color = Color(0xFF00D4FF),
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Opening camera…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.85f)
+                    )
+                }
+            }
+        }
 
         // Subtle top/bottom gradient scrims for crisp readability
         Box(
@@ -224,7 +300,11 @@ fun CameraRecorderScreen(
                     modifier = Modifier.weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (uiState.recordingState != RecordingState.IDLE) {
+                    if (uiState.recordingState == RecordingState.RECORDING ||
+                        uiState.recordingState == RecordingState.PAUSED ||
+                        uiState.recordingState == RecordingState.FINALIZING ||
+                        uiState.recordingState == RecordingState.PREPARING
+                    ) {
                         val pulse = rememberInfiniteTransition(label = "rec_pulse")
                         val dotAlpha by pulse.animateFloat(
                             initialValue = 1f,
@@ -236,8 +316,32 @@ fun CameraRecorderScreen(
                             label = "rec_alpha"
                         )
                         val isPaused = uiState.recordingState == RecordingState.PAUSED
+                        val pillText = when (uiState.recordingState) {
+                            RecordingState.PREPARING -> "STARTING…"
+                            RecordingState.FINALIZING -> "SAVING…"
+                            RecordingState.PAUSED -> buildString {
+                                append("PAUSED ")
+                                append(formatDuration(uiState.elapsedMs))
+                                if (uiState.recordedBytes > 0L) {
+                                    append(" · ")
+                                    append(formatBytes(uiState.recordedBytes))
+                                }
+                            }
+                            else -> buildString {
+                                append("REC ")
+                                append(formatDuration(uiState.elapsedMs))
+                                if (uiState.recordedBytes > 0L) {
+                                    append(" · ")
+                                    append(formatBytes(uiState.recordedBytes))
+                                }
+                            }
+                        }
                         Surface(
-                            color = if (isPaused) Color(0xCC9A6700) else Color(0xCCE53935),
+                            color = when (uiState.recordingState) {
+                                RecordingState.PAUSED -> Color(0xCC9A6700)
+                                RecordingState.PREPARING, RecordingState.FINALIZING -> Color(0xCC334155)
+                                else -> Color(0xCCE53935)
+                            },
                             shape = RoundedCornerShape(24.dp),
                             modifier = Modifier.testTag("camera_recording_timer_pill")
                         ) {
@@ -254,14 +358,7 @@ fun CameraRecorderScreen(
                                         .background(Color.White)
                                 )
                                 Text(
-                                    text = buildString {
-                                        append(if (isPaused) "PAUSED " else "REC ")
-                                        append(formatDuration(uiState.elapsedMs))
-                                        if (uiState.recordedBytes > 0L) {
-                                            append(" · ")
-                                            append(formatBytes(uiState.recordedBytes))
-                                        }
-                                    },
+                                    text = pillText,
                                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                     color = Color.White
                                 )
@@ -325,11 +422,19 @@ fun CameraRecorderScreen(
                 }
             }
 
-            // Live Notice / Error Banner
-            val bannerMsg = uiState.errorMessage ?: uiState.noticeMessage
+            // Live Notice / Error Banner (when preview is streaming)
+            val bannerMsg = if (uiState.isPreviewStreaming) {
+                uiState.errorMessage ?: uiState.noticeMessage
+            } else {
+                uiState.noticeMessage
+            }
             if (bannerMsg != null) {
                 Surface(
-                    color = if (uiState.errorMessage != null) Color(0xE6B71C1C) else Color(0xD91E293B),
+                    color = if (uiState.errorMessage != null && uiState.isPreviewStreaming) {
+                        Color(0xE6B71C1C)
+                    } else {
+                        Color(0xD91E293B)
+                    },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -355,7 +460,6 @@ fun CameraRecorderScreen(
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Zoom Control Slider + quick ratio chips
             if (uiState.maxZoomRatio > 1.05f) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -413,7 +517,6 @@ fun CameraRecorderScreen(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left: Recordings Gallery OR Pause/Resume while recording
                 if (uiState.recordingState == RecordingState.RECORDING || uiState.recordingState == RecordingState.PAUSED) {
                     Surface(
                         onClick = onPauseOrResume,
@@ -473,14 +576,18 @@ fun CameraRecorderScreen(
                 }
 
                 // Center: Main Record / Stop Shutter Button
-                val isRecActive = uiState.recordingState != RecordingState.IDLE
+                val isRecActive = uiState.recordingState == RecordingState.RECORDING ||
+                    uiState.recordingState == RecordingState.PAUSED
+                val isBusy = uiState.recordingState == RecordingState.PREPARING ||
+                    uiState.recordingState == RecordingState.FINALIZING
                 Surface(
                     onClick = {
                         if (isRecActive) onStopRecording() else onStartRecording()
                     },
+                    enabled = !isBusy,
                     shape = CircleShape,
                     color = Color.Transparent,
-                    border = BorderStroke(4.dp, Color.White),
+                    border = BorderStroke(4.dp, if (isBusy) Color.White.copy(alpha = 0.45f) else Color.White),
                     modifier = Modifier
                         .size(82.dp)
                         .testTag("camera_record_stop_btn")
@@ -490,7 +597,7 @@ fun CameraRecorderScreen(
                             modifier = Modifier
                                 .size(if (isRecActive) 32.dp else 64.dp)
                                 .clip(if (isRecActive) RoundedCornerShape(8.dp) else CircleShape)
-                                .background(Color(0xFFE53935))
+                                .background(if (isBusy) Color(0x88E53935) else Color(0xFFE53935))
                         )
                     }
                 }
@@ -503,6 +610,7 @@ fun CameraRecorderScreen(
                     if (uiState.photoCaptureAvailable) {
                         Surface(
                             onClick = onCapturePhoto,
+                            enabled = !uiState.isCapturingPhoto && !isBusy,
                             shape = CircleShape,
                             color = Color.White.copy(alpha = 0.2f),
                             border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.85f)),
@@ -651,20 +759,49 @@ fun CameraRecorderScreen(
     }
 }
 
+private fun unwrapActivityContext(context: Context): Context {
+    var current: Context = context
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        val base = current.baseContext ?: break
+        if (base === current) break
+        current = base
+    }
+    return context
+}
+
 @Composable
 private fun CameraPreviewHost(
-    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
-    onAttach: (androidx.lifecycle.LifecycleOwner, PreviewView) -> Unit,
+    lifecycleOwner: LifecycleOwner,
+    retryKey: Int,
+    onAttach: (LifecycleOwner, PreviewView) -> Unit,
+    onStreamStateChanged: (Boolean) -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var createdView by remember { mutableStateOf<PreviewView?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
+    // Re-attach cleanly when the user taps Retry
+    LaunchedEffect(retryKey, previewViewRef) {
+        val pv = previewViewRef ?: return@LaunchedEffect
+        if (retryKey > 0 && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            onAttach(lifecycleOwner, pv)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, previewViewRef) {
+        val pv = previewViewRef
+        val streamObserver = Observer<PreviewView.StreamState> { state ->
+            onStreamStateChanged(state == PreviewView.StreamState.STREAMING)
+        }
+        pv?.previewStreamState?.observe(lifecycleOwner, streamObserver)
+
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    createdView?.let { onAttach(lifecycleOwner, it) }
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                    if (pv != null) {
+                        pv.post { onAttach(lifecycleOwner, pv) }
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     onStop()
@@ -672,24 +809,33 @@ private fun CameraPreviewHost(
                 else -> Unit
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+
+        if (pv != null && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            pv.post { onAttach(lifecycleOwner, pv) }
+        }
+
         onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            onStop()
+            if (pv != null) {
+                pv.previewStreamState.removeObserver(streamObserver)
+                onStop()
+            }
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
         }
     }
 
     AndroidView(
         factory = { ctx ->
-            PreviewView(ctx).apply {
+            val safeContext = unwrapActivityContext(ctx)
+            PreviewView(safeContext).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
                 scaleType = PreviewView.ScaleType.FILL_CENTER
-                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                createdView = this
-                onAttach(lifecycleOwner, this)
+                // PERFORMANCE (SurfaceView) is CameraX's recommended mode for reliable video recording previews
+                implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+                previewViewRef = this
             }
         },
         modifier = modifier

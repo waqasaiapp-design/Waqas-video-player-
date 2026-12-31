@@ -59,6 +59,9 @@ class LockCenterViewModel(
     private val _uiState = MutableStateFlow(LockCenterUiState())
     val uiState: StateFlow<LockCenterUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    var onMediaRestoredToGallery: ((VaultMediaType) -> Unit)? = null
+
     init {
         viewModelScope.launch {
             AppLockService.isRunning.collect { running ->
@@ -175,6 +178,11 @@ class LockCenterViewModel(
             runCatching {
                 securityPreferences.saveNewPin(pin)
             }.onSuccess { recoveryCode ->
+                val updated = securityPreferences.currentState()
+                if (updated.lockedAppPackages.isNotEmpty() && !updated.appLockServiceEnabled) {
+                    securityPreferences.setAppLockServiceEnabled(true)
+                }
+                AppLockManager.syncServiceState(appContext, securityPreferences.currentState())
                 _uiState.update {
                     it.copy(
                         isVaultUnlocked = true,
@@ -282,9 +290,29 @@ class LockCenterViewModel(
                 return@launch
             }
             securityPreferences.setAppLockServiceEnabled(enabled)
-            AppLockManager.syncServiceState(appContext, securityPreferences.currentState())
-            if (enabled && !AppLockManager.hasUsageStatsPermission(appContext)) {
-                _uiState.update { it.copy(statusMessage = "Grant Usage Access to monitor locked apps.") }
+            val current = securityPreferences.currentState()
+            val diag = AppLockManager.inspectUsageAccess(appContext)
+            _uiState.update {
+                it.copy(
+                    hasUsageAccess = diag.hasUsageAccess,
+                    hasOverlayPermission = diag.hasOverlayPermission,
+                    usageDiagnostic = diag
+                )
+            }
+            AppLockManager.syncServiceState(appContext, current)
+            if (enabled) {
+                val msg = when {
+                    !diag.hasUsageAccess && !diag.hasOverlayPermission ->
+                        "Grant Usage Access & Display Over Other Apps to lock apps."
+                    !diag.hasUsageAccess ->
+                        "Grant Usage Access to monitor locked apps."
+                    !diag.hasOverlayPermission ->
+                        "Enable Display Over Other Apps so Android 10–16 allows the lock screen."
+                    current.lockedAppPackages.isEmpty() ->
+                        "Select at least one app below to lock."
+                    else -> "App Lock protection enabled."
+                }
+                _uiState.update { it.copy(statusMessage = msg) }
             }
         }
     }
@@ -300,17 +328,54 @@ class LockCenterViewModel(
 
     fun toggleLockedApp(packageName: String, locked: Boolean) {
         viewModelScope.launch {
+            val before = securityPreferences.currentState()
+            if (locked && !before.hasPin) {
+                _uiState.update { it.copy(statusMessage = "Create a Lock Center PIN first to lock apps.") }
+                return@launch
+            }
             securityPreferences.toggleLockedApp(packageName, locked)
-            if (!locked) AppLockManager.clearUnlockForPackage(packageName)
-            val updated = _uiState.value.installedApps.map {
+            if (!locked) {
+                AppLockManager.clearUnlockForPackage(packageName)
+            } else if (AppLockManager.shouldAutoEnableAppLock(
+                    hasPin = before.hasPin,
+                    currentlyEnabled = before.appLockServiceEnabled,
+                    lockingApp = true
+                )
+            ) {
+                securityPreferences.setAppLockServiceEnabled(true)
+            }
+            val updatedSettings = securityPreferences.currentState()
+            val diag = AppLockManager.inspectUsageAccess(appContext)
+            val updatedApps = _uiState.value.installedApps.map {
                 if (it.packageName == packageName) it.copy(isLocked = locked) else it
             }.sortedWith(
                 compareByDescending<InstalledAppInfo> { it.isLocked }
                     .thenByDescending { it.isPopularCategory }
                     .thenBy { it.appName.lowercase() }
             )
-            _uiState.update { it.copy(installedApps = updated) }
-            AppLockManager.syncServiceState(appContext, securityPreferences.currentState())
+            val msg = if (locked) {
+                when {
+                    !diag.hasUsageAccess && !diag.hasOverlayPermission ->
+                        "App added. Grant Usage Access & Display Over Other Apps to lock it."
+                    !diag.hasUsageAccess ->
+                        "App added. Grant Usage Access to activate App Lock."
+                    !diag.hasOverlayPermission ->
+                        "App added. Enable Display Over Other Apps so the lock screen opens."
+                    else -> "App Lock active for selected app."
+                }
+            } else {
+                "App unlocked."
+            }
+            _uiState.update {
+                it.copy(
+                    installedApps = updatedApps,
+                    hasUsageAccess = diag.hasUsageAccess,
+                    hasOverlayPermission = diag.hasOverlayPermission,
+                    usageDiagnostic = diag,
+                    statusMessage = msg
+                )
+            }
+            AppLockManager.syncServiceState(appContext, updatedSettings)
         }
     }
 
@@ -373,6 +438,7 @@ class LockCenterViewModel(
         viewModelScope.launch {
             vaultRepository.restoreToGallery(entry, removeAfterRestore)
                 .onSuccess { path ->
+                    onMediaRestoredToGallery?.invoke(entry.type)
                     val actionMsg = if (removeAfterRestore) {
                         "Restored to $path"
                     } else {

@@ -13,6 +13,7 @@ enum class CameraLensOption {
 
 enum class RecordingState {
     IDLE,
+    PREPARING,
     RECORDING,
     PAUSED,
     FINALIZING
@@ -102,6 +103,8 @@ data class CameraUiState(
     val lastCapturedPhotoUri: String? = null,
     val isShowingRecordings: Boolean = false,
     val isBackgroundActive: Boolean = false,
+    val isInitializingPreview: Boolean = false,
+    val isPreviewStreaming: Boolean = false,
     val noticeMessage: String? = null,
     val errorMessage: String? = null,
     val isScreenOpen: Boolean = false,

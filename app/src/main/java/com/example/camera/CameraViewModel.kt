@@ -42,6 +42,7 @@ class CameraViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private var pendingStartWithAudio = false
+    private var pendingStartInFlight = false
 
     val manager: CameraRecorderManager = CameraRecorderManager(app) { event ->
         when (event) {
@@ -54,11 +55,21 @@ class CameraViewModel(
                         minZoomRatio = event.minZoom,
                         maxZoomRatio = event.maxZoom,
                         zoomRatio = event.zoomRatio,
-                        photoCaptureAvailable = event.photoCaptureAvailable
+                        photoCaptureAvailable = event.photoCaptureAvailable,
+                        isInitializingPreview = false
+                    )
+                }
+            }
+            is CameraRecorderManager.CameraManagerCallback.PreviewStateChanged -> {
+                _uiState.update {
+                    it.copy(
+                        isInitializingPreview = event.isInitializing,
+                        isPreviewStreaming = if (event.isInitializing) false else it.isPreviewStreaming
                     )
                 }
             }
             is CameraRecorderManager.CameraManagerCallback.RecordingProgress -> {
+                pendingStartInFlight = false
                 _uiState.update {
                     it.copy(
                         recordingState = event.state,
@@ -68,6 +79,7 @@ class CameraViewModel(
                 }
             }
             is CameraRecorderManager.CameraManagerCallback.RecordingFinalized -> {
+                pendingStartInFlight = false
                 val msg = when {
                     event.wasRecoveredPartial -> event.errorMessage
                     event.errorMessage != null -> event.errorMessage
@@ -103,7 +115,14 @@ class CameraViewModel(
                 _uiState.update { it.copy(noticeMessage = event.message) }
             }
             is CameraRecorderManager.CameraManagerCallback.CameraError -> {
-                _uiState.update { it.copy(errorMessage = event.message) }
+                pendingStartInFlight = false
+                _uiState.update {
+                    it.copy(
+                        recordingState = if (it.recordingState == RecordingState.PREPARING) RecordingState.IDLE else it.recordingState,
+                        isInitializingPreview = false,
+                        errorMessage = event.message
+                    )
+                }
             }
         }
     }
@@ -115,17 +134,24 @@ class CameraViewModel(
         CameraRecordingService.onStopRequested = {
             stopRecordingFromNotification()
         }
-        CameraRecordingService.onServiceReady = { service ->
-            if (_uiState.value.recordingState == RecordingState.IDLE) {
-                manager.startRecording(service, pendingStartWithAudio)
+        CameraRecordingService.onServiceReady = { _, audioAllowed ->
+            if (pendingStartInFlight) {
+                pendingStartInFlight = false
+                if (pendingStartWithAudio && !audioAllowed) {
+                    _uiState.update {
+                        it.copy(noticeMessage = "Recording video without audio (Android restricted microphone service).")
+                    }
+                }
+                manager.startRecording(withAudio = pendingStartWithAudio && audioAllowed)
             }
         }
-        CameraRecordingService.onForegroundDenied = { msg ->
-            _uiState.update {
-                it.copy(
-                    recordingState = RecordingState.IDLE,
-                    errorMessage = msg
-                )
+        CameraRecordingService.onForegroundDenied = { reason ->
+            if (pendingStartInFlight) {
+                pendingStartInFlight = false
+                _uiState.update {
+                    it.copy(noticeMessage = "Recording in foreground mode ($reason)")
+                }
+                manager.startRecording(withAudio = pendingStartWithAudio)
             }
         }
     }
@@ -145,10 +171,6 @@ class CameraViewModel(
         }
     }
 
-    /**
-     * Always locks camera UI access on entry so the fixed owner password is required every time
-     * the user opens the Camera / Video Recording section. Does NOT interrupt active recording.
-     */
     fun openCameraScreen() {
         viewModelScope.launch(Dispatchers.IO) {
             _ownerAuthState.value = ownerAuthManager.loadState()
@@ -158,15 +180,13 @@ class CameraViewModel(
                 isScreenOpen = true,
                 isUnlocked = false,
                 isShowingRecordings = false,
-                isBackgroundActive = false
+                isBackgroundActive = false,
+                isPreviewStreaming = false,
+                errorMessage = null
             )
         }
     }
 
-    /**
-     * Verifies the fixed owner password strictly for the Camera / Video Recording System.
-     * On success, unlocks the recording interface and loads saved recordings.
-     */
     suspend fun verifyRecordingPassword(candidate: String): OwnerVerifyResult {
         _uiState.update { it.copy(isVerifyingPassword = true) }
         return try {
@@ -184,43 +204,41 @@ class CameraViewModel(
         }
     }
 
-    /**
-     * Locks Camera UI access when the user leaves the app or locks the screen.
-     * Deliberately leaves any active authorized CameraRecordingService session running.
-     */
     fun lockCameraAccess() {
-        _uiState.update { it.copy(isUnlocked = false, isShowingRecordings = false) }
+        pendingStartInFlight = false
+        _uiState.update {
+            it.copy(
+                isUnlocked = false,
+                isShowingRecordings = false,
+                isPreviewStreaming = false,
+                isInitializingPreview = false
+            )
+        }
+        manager.detachPreviewOnly()
         viewModelScope.launch(Dispatchers.IO) {
             _ownerAuthState.value = ownerAuthManager.markLocked()
         }
     }
 
     fun closeCameraScreen() {
-        if (manager.isRecordingActive) {
-            _uiState.update {
-                it.copy(
-                    isScreenOpen = false,
-                    isUnlocked = false,
-                    isShowingRecordings = false,
-                    isBackgroundActive = true,
-                    noticeMessage = "CAMERA RECORDING ACTIVE in notification. Tap Stop Recording anytime."
-                )
-            }
-        } else {
-            manager.releaseIfIdle()
-            _uiState.update {
-                it.copy(
-                    isScreenOpen = false,
-                    isUnlocked = false,
-                    isShowingRecordings = false
-                )
-            }
+        pendingStartInFlight = false
+        manager.releaseAll()
+        _uiState.update {
+            it.copy(
+                isScreenOpen = false,
+                isUnlocked = false,
+                isShowingRecordings = false,
+                isBackgroundActive = false,
+                isPreviewStreaming = false,
+                isInitializingPreview = false,
+                recordingState = if (it.recordingState == RecordingState.PREPARING) RecordingState.IDLE else it.recordingState
+            )
         }
     }
 
     fun attachPreview(owner: LifecycleOwner, view: PreviewView) {
         val s = _uiState.value
-        if (!s.isUnlocked) return
+        if (!s.isUnlocked || !s.hasCameraPermission) return
         manager.attachPreview(
             owner = owner,
             view = view,
@@ -233,7 +251,17 @@ class CameraViewModel(
         )
     }
 
+    fun onPreviewStreamStateChanged(isStreaming: Boolean) {
+        _uiState.update {
+            it.copy(
+                isPreviewStreaming = isStreaming,
+                isInitializingPreview = if (isStreaming) false else it.isInitializingPreview
+            )
+        }
+    }
+
     fun onPreviewStopped() {
+        _uiState.update { it.copy(isPreviewStreaming = false, isInitializingPreview = false) }
         manager.detachPreviewOnly()
     }
 
@@ -245,7 +273,7 @@ class CameraViewModel(
             return
         }
         val next = if (s.lens == CameraLensOption.BACK) CameraLensOption.FRONT else CameraLensOption.BACK
-        _uiState.update { it.copy(lens = next, torchEnabled = false) }
+        _uiState.update { it.copy(lens = next, torchEnabled = false, errorMessage = null) }
         rebind()
     }
 
@@ -285,19 +313,19 @@ class CameraViewModel(
 
     fun setResolution(option: VideoResolutionOption) {
         if (!_uiState.value.isUnlocked) return
-        _uiState.update { it.copy(selectedResolution = option) }
+        _uiState.update { it.copy(selectedResolution = option, errorMessage = null) }
         rebind()
     }
 
     fun setFps(option: VideoFpsOption) {
         if (!_uiState.value.isUnlocked) return
-        _uiState.update { it.copy(selectedFps = option) }
+        _uiState.update { it.copy(selectedFps = option, errorMessage = null) }
         rebind()
     }
 
     fun setQualityLevel(level: VideoQualityLevel) {
         if (!_uiState.value.isUnlocked) return
-        _uiState.update { it.copy(selectedQualityLevel = level) }
+        _uiState.update { it.copy(selectedQualityLevel = level, errorMessage = null) }
         rebind()
     }
 
@@ -327,11 +355,31 @@ class CameraViewModel(
             _uiState.update { it.copy(errorMessage = "Camera permission is required before recording.") }
             return
         }
-        if (s.recordingState != RecordingState.IDLE) return
+        if (s.recordingState != RecordingState.IDLE || pendingStartInFlight) return
 
         val withAudio = s.micEnabled && s.hasAudioPermission
         pendingStartWithAudio = withAudio
-        CameraRecordingService.start(app, withAudio, s.selectedResolution.shortLabel)
+        pendingStartInFlight = true
+        _uiState.update {
+            it.copy(
+                recordingState = RecordingState.PREPARING,
+                errorMessage = null
+            )
+        }
+
+        val serviceStarted = CameraRecordingService.start(
+            context = app,
+            withAudio = withAudio,
+            resolutionLabel = s.selectedResolution.shortLabel
+        )
+        if (!serviceStarted) {
+            // Android 14/15/16 blocked startForegroundService; record directly in foreground instead of crashing
+            pendingStartInFlight = false
+            _uiState.update {
+                it.copy(noticeMessage = "Recording in foreground mode.")
+            }
+            manager.startRecording(withAudio = withAudio)
+        }
     }
 
     fun pauseOrResumeRecording() {
@@ -345,11 +393,12 @@ class CameraViewModel(
 
     fun stopRecording() {
         if (!_uiState.value.isUnlocked) return
+        pendingStartInFlight = false
         manager.stopRecording()
     }
 
     private fun stopRecordingFromNotification() {
-        // Always allow stopping an active authorized recording from its visible notification.
+        pendingStartInFlight = false
         manager.stopRecording()
     }
 
@@ -420,12 +469,11 @@ class CameraViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        if (!manager.isRecordingActive) {
-            manager.releaseIfIdle()
-            CameraRecordingService.onStopRequested = null
-            CameraRecordingService.onServiceReady = null
-            CameraRecordingService.onForegroundDenied = null
-        }
+        pendingStartInFlight = false
+        CameraRecordingService.onStopRequested = null
+        CameraRecordingService.onServiceReady = null
+        CameraRecordingService.onForegroundDenied = null
+        manager.releaseAll()
     }
 
     class Factory(

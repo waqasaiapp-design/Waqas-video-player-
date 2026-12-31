@@ -19,7 +19,8 @@ data class VaultEntry(
     val width: Int = 0,
     val height: Int = 0,
     val originalUriString: String = "",
-    val verifiedAtImport: Boolean = true
+    val verifiedAtImport: Boolean = true,
+    val originalRelativePath: String = ""
 )
 
 data class VaultImportProgress(

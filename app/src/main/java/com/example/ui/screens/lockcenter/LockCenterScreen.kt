@@ -511,41 +511,7 @@ fun LockCenterScreen(
         VaultImportProgressDialog(progress = progress)
     }
 
-    // Safe original deletion confirmation dialog (never delete originals silently!)
-    if (ui.pendingOriginalDeleteUris.isNotEmpty()) {
-        val unresolvedCount = ui.pendingUnresolvedOriginalNames.size
-        AlertDialog(
-            onDismissRequest = { lockViewModel.clearPendingOriginalDeletes() },
-            containerColor = SlateContainer,
-            title = { Text("Remove Original Copies?") },
-            text = {
-                Text(
-                    buildString {
-                        append("Your ${ui.pendingOriginalDeleteUris.size} imported file(s) have been encrypted with AES-256-GCM and verified by SHA-256 checksum.\n\n")
-                        append("Would you like Android to ask your permission to remove the original unencrypted copies from your public gallery so they stay hidden?")
-                        if (unresolvedCount > 0) {
-                            append("\n\nNote: $unresolvedCount file(s) could not be linked to a local Gallery item (e.g., cloud photo) and must be removed manually if needed.")
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall
-                )
-            },
-            dismissButton = {
-                TextButton(onClick = { lockViewModel.clearPendingOriginalDeletes() }) {
-                    Text("Keep Originals")
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val uris = ui.pendingOriginalDeleteUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
-                    lockViewModel.clearPendingOriginalDeletes()
-                    if (uris.isNotEmpty()) onRequestDeleteOriginalUris(uris)
-                }) {
-                    Text("Hide & Remove Originals")
-                }
-            }
-        )
-    }
+    // System Gallery removal prompt is launched automatically by MainActivity right after encryption & SHA-256 verification.
 
     ui.freshlyGeneratedRecoveryCode?.let { code ->
         RecoveryCodeDisplayDialog(

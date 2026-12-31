@@ -165,6 +165,16 @@ class VaultRepository(
                 }
                 if (alreadyExists) {
                     runCatching { tmpFile.delete() }
+                    val existingDeleteUri = resolveDeletableMediaStoreUri(
+                        uri = uri,
+                        type = type,
+                        displayName = meta.displayName,
+                        sizeBytes = encryptSummary.plaintextBytes
+                    )
+                    if (existingDeleteUri != null) {
+                        val s = existingDeleteUri.toString()
+                        if (s !in deletableOriginals) deletableOriginals.add(s)
+                    }
                     skippedDuplicates.add(safeName)
                     return@forEachIndexed
                 }
@@ -251,7 +261,8 @@ class VaultRepository(
                     width = width,
                     height = height,
                     originalUriString = (resolvedDeleteUri ?: uri).toString(),
-                    verifiedAtImport = true
+                    verifiedAtImport = true,
+                    originalRelativePath = queryRelativePath(resolvedDeleteUri ?: uri)
                 )
                 mutex.withLock {
                     val updated = listOf(entry) + readIndexInternal()
@@ -438,41 +449,69 @@ class VaultRepository(
                 } else {
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 }
-                val relPath = if (entry.type == VaultMediaType.PHOTO) {
+                val fallbackRelPath = if (entry.type == VaultMediaType.PHOTO) {
                     "Pictures/WAQAS RESTORED"
                 } else {
                     "Movies/WAQAS RESTORED"
                 }
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, entry.mimeType)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                val safeOriginalRel = sanitizeRelativePathForRestore(entry.originalRelativePath, entry.type)
+                val targetRelPath = safeOriginalRel ?: fallbackRelPath
+
+                fun insertAndWrite(relPath: String): String {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, entry.mimeType)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val itemUri = context.contentResolver.insert(collection, values)
+                        ?: throw IOException("MediaStore could not create restored file.")
+                    try {
+                        val summary = FileInputStream(encFile).use { encIn ->
+                            context.contentResolver.openOutputStream(itemUri)?.use { out ->
+                                SecurityCrypto.decryptStream(encIn, out, key)
+                            } ?: throw IOException("Unable to open restored file output stream.")
+                        }
+                        if (entry.originalSha256.isNotBlank() && summary.sha256Hex != entry.originalSha256) {
+                            throw IOException("Restored checksum mismatch — keeping private copy safe.")
+                        }
+                        values.clear()
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        context.contentResolver.update(itemUri, values, null, null)
+                        return "$relPath$cleanName"
+                    } catch (e: Throwable) {
+                        runCatching { context.contentResolver.delete(itemUri, null, null) }
+                        throw e
+                    }
                 }
-                val itemUri = context.contentResolver.insert(collection, values)
-                    ?: throw IOException("MediaStore could not create restored file.")
-                try {
-                    val summary = FileInputStream(encFile).use { encIn ->
-                        context.contentResolver.openOutputStream(itemUri)?.use { out ->
-                            SecurityCrypto.decryptStream(encIn, out, key)
-                        } ?: throw IOException("Unable to open restored file output stream.")
+
+                val normalizedTarget = if (targetRelPath.endsWith('/')) targetRelPath else "$targetRelPath/"
+                runCatching {
+                    insertAndWrite(normalizedTarget)
+                }.getOrElse { firstErr ->
+                    if (safeOriginalRel != null) {
+                        val fallbackNormalized = "$fallbackRelPath/"
+                        insertAndWrite(fallbackNormalized)
+                    } else {
+                        throw firstErr
                     }
-                    if (entry.originalSha256.isNotBlank() && summary.sha256Hex != entry.originalSha256) {
-                        throw IOException("Restored checksum mismatch — keeping private copy safe.")
-                    }
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    context.contentResolver.update(itemUri, values, null, null)
-                    "$relPath/$cleanName"
-                } catch (e: Throwable) {
-                    runCatching { context.contentResolver.delete(itemUri, null, null) }
-                    throw e
                 }
             } else {
-                val baseDir = context.getExternalFilesDir(
-                    if (entry.type == VaultMediaType.PHOTO) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
-                ) ?: context.filesDir
-                val dir = File(baseDir, "WAQAS RESTORED").apply { mkdirs() }
+                @Suppress("DEPRECATION")
+                val publicDir = File(
+                    Environment.getExternalStoragePublicDirectory(
+                        if (entry.type == VaultMediaType.PHOTO) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+                    ),
+                    "WAQAS RESTORED"
+                )
+                val dir = if (runCatching { publicDir.mkdirs(); publicDir.canWrite() }.getOrDefault(false)) {
+                    publicDir
+                } else {
+                    val baseDir = context.getExternalFilesDir(
+                        if (entry.type == VaultMediaType.PHOTO) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+                    ) ?: context.filesDir
+                    File(baseDir, "WAQAS RESTORED").apply { mkdirs() }
+                }
                 val target = resolveUniqueFile(dir, cleanName)
                 val summary = FileInputStream(encFile).use { encIn ->
                     FileOutputStream(target).use { out ->
@@ -541,7 +580,8 @@ class VaultRepository(
                             width = obj.optInt("width", 0),
                             height = obj.optInt("height", 0),
                             originalUriString = obj.optString("originalUriString", ""),
-                            verifiedAtImport = obj.optBoolean("verifiedAtImport", true)
+                            verifiedAtImport = obj.optBoolean("verifiedAtImport", true),
+                            originalRelativePath = obj.optString("originalRelativePath", "")
                         )
                     )
                 }
@@ -568,6 +608,7 @@ class VaultRepository(
                     put("height", e.height)
                     put("originalUriString", e.originalUriString)
                     put("verifiedAtImport", e.verifiedAtImport)
+                    put("originalRelativePath", e.originalRelativePath)
                 }
             )
         }
@@ -604,6 +645,36 @@ class VaultRepository(
             }
         }
         return UriMeta(name, size, mime)
+    }
+
+    private fun queryRelativePath(uri: Uri): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return ""
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    if (idx >= 0) cursor.getString(idx).orEmpty().trim() else ""
+                } else ""
+            }.orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun sanitizeRelativePathForRestore(raw: String, type: VaultMediaType): String? {
+        val trimmed = raw.trim().trimStart('/')
+        if (trimmed.isEmpty() || trimmed.contains("..")) return null
+        val allowedRoots = if (type == VaultMediaType.PHOTO) {
+            listOf("DCIM/", "Pictures/")
+        } else {
+            listOf("DCIM/", "Movies/")
+        }
+        val normalized = if (trimmed.endsWith('/')) trimmed else "$trimmed/"
+        return if (allowedRoots.any { normalized.startsWith(it, ignoreCase = true) }) normalized else null
     }
 
     private fun resolveExtension(name: String, mimeType: String, type: VaultMediaType): String {

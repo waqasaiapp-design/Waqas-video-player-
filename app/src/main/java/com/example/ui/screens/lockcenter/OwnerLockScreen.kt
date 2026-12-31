@@ -11,7 +11,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -72,7 +71,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -83,7 +81,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
-import com.example.R
 import com.example.security.BiometricAuthHelper
 import com.example.security.BiometricCapabilityStatus
 import com.example.security.OwnerAuthManager
@@ -317,10 +314,11 @@ fun OwnerLockScreen(
                         .border(1.5.dp, ElectricCyan.copy(alpha = 0.72f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                    Icon(
+                        imageVector = Icons.Rounded.Security,
                         contentDescription = "WAQAS VIDEO PLAYER logo",
-                        modifier = Modifier.size(74.dp)
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(42.dp)
                     )
                 }
                 Box(

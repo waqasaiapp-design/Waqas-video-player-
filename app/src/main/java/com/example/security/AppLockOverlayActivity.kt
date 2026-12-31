@@ -2,7 +2,6 @@ package com.example.security
 
 import android.content.Intent
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -48,29 +47,33 @@ import com.example.ui.theme.WaqasPlayerTheme
  */
 class AppLockOverlayActivity : FragmentActivity() {
 
+    internal val targetPackageState = mutableStateOf("")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
-        val targetPackage = intent?.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
-        if (targetPackage.isBlank()) {
+        val initialTarget = intent?.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
+        if (initialTarget.isBlank()) {
             finish()
             return
         }
-
-        val appLabel = runCatching {
-            val ai = packageManager.getApplicationInfo(targetPackage, 0)
-            packageManager.getApplicationLabel(ai).toString()
-        }.getOrDefault(targetPackage)
+        targetPackageState.value = initialTarget
 
         val prefs = (application as WaqasPlayerApp).container.securityPreferences
         val biometricCaps = BiometricAuthHelper.inspectCapabilities(this)
 
         setContent {
             WaqasPlayerTheme(themeMode = com.example.data.AppThemeMode.DARK) {
+                val targetPackage = targetPackageState.value
+                val appLabel = remember(targetPackage) {
+                    runCatching {
+                        val ai = packageManager.getApplicationInfo(targetPackage, 0)
+                        packageManager.getApplicationLabel(ai).toString()
+                    }.getOrDefault(targetPackage)
+                }
                 val state by prefs.stateFlow.collectAsStateWithLifecycle(initialValue = SecuritySettingsState())
-                var statusError by remember { mutableStateOf<String?>(null) }
-                var showRecovery by remember { mutableStateOf(false) }
+                var statusError by remember(targetPackage) { mutableStateOf<String?>(null) }
+                var showRecovery by remember(targetPackage) { mutableStateOf(false) }
 
                 val biometricEnabled = (state.fingerprintEnabled && biometricCaps.isFingerprintReady) ||
                     (state.faceUnlockEnabled && biometricCaps.isFacePromptCompatible)
@@ -101,11 +104,12 @@ class AppLockOverlayActivity : FragmentActivity() {
                     }
                 }
 
-                LaunchedEffect(biometricEnabled) {
+                LaunchedEffect(biometricEnabled, targetPackage) {
                     if (biometricEnabled) triggerBiometric()
                 }
 
                 BackHandler {
+                    AppLockManager.clearOverlayLaunchThrottle(targetPackage)
                     val home = Intent(Intent.ACTION_MAIN).apply {
                         addCategory(Intent.CATEGORY_HOME)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -192,6 +196,17 @@ class AppLockOverlayActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val nextTarget = intent.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
+        if (nextTarget.isBlank()) {
+            finish()
+            return
+        }
+        targetPackageState.value = nextTarget
     }
 
     companion object {

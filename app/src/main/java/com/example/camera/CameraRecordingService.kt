@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -30,9 +31,9 @@ import kotlinx.coroutines.flow.asStateFlow
  *
  * - Always displays a persistent, non-hidden notification titled "CAMERA RECORDING ACTIVE"
  *   (or "CAMERA RECORDING PAUSED") with a direct "Stop Recording" action button.
- * - Never starts automatically and never hides Android camera/microphone privacy indicators.
- * - Exposes a Service LifecycleOwner so CameraX may continue recording when the user presses
- *   Home, strictly subject to Android OS background/screen-off camera policies.
+ * - Uses a valid monochrome vector smallIcon (Android 14/15/16 compliant).
+ * - Never crashes if Android blocks FGS start or microphone FGS type: falls back cleanly
+ *   and notifies [onForegroundDenied] so the caller can continue in foreground-only mode.
  */
 class CameraRecordingService : Service(), LifecycleOwner {
 
@@ -62,29 +63,37 @@ class CameraRecordingService : Service(), LifecycleOwner {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START, ACTION_UPDATE -> {
+            ACTION_START -> {
                 val isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, false)
                 val elapsedMs = intent.getLongExtra(EXTRA_ELAPSED_MS, 0L)
                 val withAudio = intent.getBooleanExtra(EXTRA_WITH_AUDIO, false)
-                val resolutionLabel = intent.getStringExtra(EXTRA_RESOLUTION) ?: ""
+                val resolutionLabel = intent.getStringExtra(EXTRA_RESOLUTION).orEmpty()
                 val notification = buildNotification(isPaused, elapsedMs, resolutionLabel)
 
-                if (intent.action == ACTION_START) {
-                    acquireWakeLock()
-                    val started = startForegroundSafely(notification, withAudio)
-                    if (!started) {
-                        onForegroundDenied?.invoke(
-                            "Android prevented starting the camera foreground service. Please grant Camera & Notification permissions and try again."
-                        )
-                        releaseWakeLock()
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
-                    _isServiceRunning.value = true
-                    onServiceReady?.invoke(this)
-                } else {
+                acquireWakeLock()
+                val outcome = startForegroundSafely(notification, withAudio)
+                if (!outcome.started) {
+                    Log.w(TAG, "Foreground start denied: ${outcome.reason}")
+                    releaseWakeLock()
+                    stopSelf()
+                    onForegroundDenied?.invoke(
+                        outcome.reason ?: "Android blocked the camera recording notification service."
+                    )
+                    return START_NOT_STICKY
+                }
+                _isServiceRunning.value = true
+                onServiceReady?.invoke(this, outcome.audioAllowed)
+            }
+            ACTION_UPDATE -> {
+                val isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, false)
+                val elapsedMs = intent.getLongExtra(EXTRA_ELAPSED_MS, 0L)
+                val resolutionLabel = intent.getStringExtra(EXTRA_RESOLUTION).orEmpty()
+                val notification = buildNotification(isPaused, elapsedMs, resolutionLabel)
+                runCatching {
                     val mgr = getSystemService(NotificationManager::class.java)
                     mgr?.notify(NOTIF_ID, notification)
+                }.onFailure { err ->
+                    Log.w(TAG, "Notification update skipped: ${err.message}")
                 }
             }
         }
@@ -97,38 +106,124 @@ class CameraRecordingService : Service(), LifecycleOwner {
             _activeService.value = null
         }
         releaseWakeLock()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        runCatching {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        }
         super.onDestroy()
     }
 
-    private fun startForegroundSafely(notification: Notification, withAudio: Boolean): Boolean {
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                val hasMicPerm = ContextCompat.checkSelfPermission(
-                    this,
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (withAudio && hasMicPerm) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                }
-                startForeground(NOTIF_ID, notification, type)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST)
+    internal data class ForegroundOutcome(
+        val started: Boolean,
+        val audioAllowed: Boolean,
+        val reason: String? = null
+    )
+
+    private fun startForegroundSafely(
+        notification: Notification,
+        withAudio: Boolean
+    ): ForegroundOutcome {
+        val hasCameraPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasCameraPerm) {
+            return ForegroundOutcome(
+                started = false,
+                audioAllowed = false,
+                reason = "Camera permission is required before starting recording."
+            )
+        }
+
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val wantsMic = withAudio && hasMicPerm
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val fullType = if (wantsMic) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
-                startForeground(NOTIF_ID, notification)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
             }
-        }.isSuccess
+            val primaryAttempt = runCatching {
+                startForeground(NOTIF_ID, notification, fullType)
+            }
+            if (primaryAttempt.isSuccess) {
+                ForegroundOutcome(started = true, audioAllowed = wantsMic)
+            } else if (wantsMic) {
+                // On Android 14/15/16, microphone FGS can throw SecurityException separately from camera
+                val err = primaryAttempt.exceptionOrNull()
+                Log.w(TAG, "Camera+Mic FGS failed (${err?.javaClass?.simpleName}), retrying camera-only")
+                val camOnly = runCatching {
+                    startForeground(
+                        NOTIF_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    )
+                }
+                if (camOnly.isSuccess) {
+                    ForegroundOutcome(started = true, audioAllowed = false)
+                } else {
+                    val camErr = camOnly.exceptionOrNull()
+                    ForegroundOutcome(
+                        started = false,
+                        audioAllowed = false,
+                        reason = camErr?.message ?: "Android blocked foreground camera service."
+                    )
+                }
+            } else {
+                val err = primaryAttempt.exceptionOrNull()
+                ForegroundOutcome(
+                    started = false,
+                    audioAllowed = false,
+                    reason = err?.message ?: "Android blocked foreground camera service."
+                )
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
+                )
+            }.fold(
+                onSuccess = { ForegroundOutcome(started = true, audioAllowed = wantsMic) },
+                onFailure = { err ->
+                    ForegroundOutcome(
+                        started = false,
+                        audioAllowed = false,
+                        reason = err.message ?: "Unable to start foreground service."
+                    )
+                }
+            )
+        } else {
+            runCatching {
+                startForeground(NOTIF_ID, notification)
+            }.fold(
+                onSuccess = { ForegroundOutcome(started = true, audioAllowed = wantsMic) },
+                onFailure = { err ->
+                    ForegroundOutcome(
+                        started = false,
+                        audioAllowed = false,
+                        reason = err.message ?: "Unable to start foreground service."
+                    )
+                }
+            )
+        }
     }
 
     private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
         }
     }
 
@@ -143,7 +238,7 @@ class CameraRecordingService : Service(), LifecycleOwner {
                     setReferenceCounted(false)
                 }
             }
-            wakeLock?.takeIf { !it.isHeld }?.acquire(3 * 60 * 60 * 1000L) // 3h safety cap
+            wakeLock?.takeIf { !it.isHeld }?.acquire(3 * 60 * 60 * 1000L)
         }
     }
 
@@ -155,23 +250,25 @@ class CameraRecordingService : Service(), LifecycleOwner {
 
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val mgr = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Camera Recording",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "Persistent indicator shown while WAQAS VIDEO PLAYER records video"
-                setShowBadge(true)
-                enableVibration(false)
-                setSound(null, null)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            runCatching {
+                val mgr = getSystemService(NotificationManager::class.java)
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Camera Recording",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Persistent indicator shown while WAQAS VIDEO PLAYER records video"
+                    setShowBadge(true)
+                    enableVibration(false)
+                    setSound(null, null)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                mgr?.createNotificationChannel(channel)
             }
-            mgr?.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(
+    internal fun buildNotification(
         isPaused: Boolean,
         elapsedMs: Long,
         resolutionLabel: String
@@ -213,22 +310,24 @@ class CameraRecordingService : Service(), LifecycleOwner {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notif_camera)
             .setContentTitle(title)
             .setContentText(details)
             .setContentIntent(openPi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setAutoCancel(false)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(0, getString(R.string.camera_notif_stop), stopPi)
             .build()
     }
 
     companion object {
+        private const val TAG = "CameraRecordingService"
         const val CHANNEL_ID = "waqas_camera_recording"
         const val NOTIF_ID = 49101
         const val ACTION_START = "com.example.camera.START"
@@ -251,12 +350,17 @@ class CameraRecordingService : Service(), LifecycleOwner {
         var onStopRequested: (() -> Unit)? = null
 
         @Volatile
-        var onServiceReady: ((CameraRecordingService) -> Unit)? = null
+        var onServiceReady: ((CameraRecordingService, Boolean) -> Unit)? = null
 
         @Volatile
         var onForegroundDenied: ((String) -> Unit)? = null
 
-        fun start(context: Context, withAudio: Boolean, resolutionLabel: String) {
+        /**
+         * Safely starts the foreground notification service.
+         * Returns `true` if Android accepted the start request, `false` if blocked
+         * (e.g. ForegroundServiceStartNotAllowedException / SecurityException on Android 14–16).
+         */
+        fun start(context: Context, withAudio: Boolean, resolutionLabel: String): Boolean {
             val intent = Intent(context, CameraRecordingService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_WITH_AUDIO, withAudio)
@@ -264,7 +368,12 @@ class CameraRecordingService : Service(), LifecycleOwner {
                 putExtra(EXTRA_ELAPSED_MS, 0L)
                 putExtra(EXTRA_RESOLUTION, resolutionLabel)
             }
-            ContextCompat.startForegroundService(context, intent)
+            return runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "startForegroundService failed safely: ${err.javaClass.simpleName}: ${err.message}")
+            }.getOrDefault(false)
         }
 
         fun updateStatus(
@@ -284,6 +393,7 @@ class CameraRecordingService : Service(), LifecycleOwner {
         }
 
         fun stop(context: Context) {
+            _isServiceRunning.value = false
             runCatching {
                 context.stopService(Intent(context, CameraRecordingService::class.java))
             }

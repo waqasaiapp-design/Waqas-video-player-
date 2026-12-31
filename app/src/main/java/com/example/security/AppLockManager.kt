@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ConcurrentHashMap
 
@@ -22,9 +23,16 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object AppLockManager {
 
+    private const val TAG = "AppLockManager"
+    const val OVERLAY_LAUNCH_THROTTLE_MS = 1800L
+    const val DEFAULT_USAGE_LOOKBACK_MS = 180_000L
+    private const val USAGE_STATS_FALLBACK_WINDOW_MS = 600_000L
+
     private val temporaryUnlocks = ConcurrentHashMap<String, Long>()
     @Volatile private var settingsGraceUntilMs: Long = 0L
     @Volatile private var lastObservedForegroundPkg: String? = null
+    @Volatile private var lastOverlayLaunchedFor: String? = null
+    @Volatile private var lastOverlayLaunchedAtMs: Long = 0L
 
     private val ignoredPackages = setOf(
         "com.android.systemui",
@@ -145,13 +153,17 @@ object AppLockManager {
 
     fun openOverlaySettings(context: Context): Boolean {
         grantSettingsGracePeriod()
-        val intent = Intent(
+        val specific = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
             Uri.parse("package:${context.packageName}")
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runCatching { context.startActivity(intent); true }.getOrDefault(false)
+        val generic = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(specific); true }
+            .getOrElse { runCatching { context.startActivity(generic); true }.getOrDefault(false) }
     }
 
     fun grantSettingsGracePeriod(durationMs: Long = 20_000L) {
@@ -164,15 +176,48 @@ object AppLockManager {
 
     fun markAppUnlocked(packageName: String, nowMs: Long = System.currentTimeMillis()) {
         temporaryUnlocks[packageName] = nowMs
+        // Keep lastObservedForegroundPkg anchored to the unlocked app so returning from our
+        // overlay activity does not trigger an immediate relock loop when timeoutSec == 0.
+        lastObservedForegroundPkg = packageName
+        clearOverlayLaunchThrottle(packageName)
     }
 
     fun clearTemporaryUnlocks() {
         temporaryUnlocks.clear()
         lastObservedForegroundPkg = null
+        lastOverlayLaunchedFor = null
+        lastOverlayLaunchedAtMs = 0L
     }
 
     fun clearUnlockForPackage(packageName: String) {
         temporaryUnlocks.remove(packageName)
+        clearOverlayLaunchThrottle(packageName)
+    }
+
+    fun shouldThrottleOverlayLaunch(packageName: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val lastPkg = lastOverlayLaunchedFor ?: return false
+        val lastAt = lastOverlayLaunchedAtMs
+        return lastPkg == packageName && (nowMs - lastAt) in 0 until OVERLAY_LAUNCH_THROTTLE_MS
+    }
+
+    fun recordOverlayLaunched(packageName: String, nowMs: Long = System.currentTimeMillis()) {
+        lastOverlayLaunchedFor = packageName
+        lastOverlayLaunchedAtMs = nowMs
+    }
+
+    fun clearOverlayLaunchThrottle(packageName: String? = null) {
+        if (packageName == null || lastOverlayLaunchedFor == packageName) {
+            lastOverlayLaunchedFor = null
+            lastOverlayLaunchedAtMs = 0L
+        }
+    }
+
+    fun shouldAutoEnableAppLock(
+        hasPin: Boolean,
+        currentlyEnabled: Boolean,
+        lockingApp: Boolean
+    ): Boolean {
+        return hasPin && lockingApp && !currentlyEnabled
     }
 
     /**
@@ -210,8 +255,12 @@ object AppLockManager {
 
     fun updateLastObservedForeground(pkg: String?, ownPkg: String, timeoutSec: Int) {
         if (pkg.isNullOrBlank()) return
+        // Do NOT overwrite lastObservedForegroundPkg with our own package (e.g. AppLockOverlayActivity),
+        // otherwise finishing the overlay after unlocking would look like leaving the locked app and
+        // immediately re-lock it in an infinite loop when timeoutSec == 0.
+        if (pkg == ownPkg) return
         val prev = lastObservedForegroundPkg
-        if (prev != null && prev != pkg && pkg != ownPkg) {
+        if (prev != null && prev != pkg) {
             // When timeout is "Immediately", lock the previously unlocked app the instant user switches away
             if (timeoutSec <= 0) {
                 temporaryUnlocks.remove(prev)
@@ -228,7 +277,7 @@ object AppLockManager {
         }.getOrNull()
     }
 
-    fun queryLatestForegroundPackage(context: Context, lookbackMs: Long = 30_000L): String? {
+    fun queryLatestForegroundPackage(context: Context, lookbackMs: Long = DEFAULT_USAGE_LOOKBACK_MS): String? {
         if (!hasUsageStatsPermission(context)) return null
         return runCatching {
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
@@ -246,12 +295,26 @@ object AppLockManager {
                     @Suppress("DEPRECATION")
                     event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
                 }
-                if (isForeground && event.timeStamp >= latestTime) {
+                if (isForeground && !event.packageName.isNullOrBlank() && event.timeStamp >= latestTime) {
                     latestTime = event.timeStamp
                     latestPkg = event.packageName
                 }
             }
-            latestPkg
+            if (latestPkg != null) {
+                return@runCatching latestPkg
+            }
+            // Fallback when an OEM delays/omits UsageEvents or the user stayed in one app longer than lookbackMs.
+            val stats = usm.queryUsageStats(
+                UsageStatsManager.INTERVAL_DAILY,
+                end - USAGE_STATS_FALLBACK_WINDOW_MS,
+                end
+            )
+            stats
+                ?.filter { it.lastTimeUsed > 0L && !it.packageName.isNullOrBlank() }
+                ?.maxByOrNull { it.lastTimeUsed }
+                ?.packageName
+        }.onFailure { err ->
+            Log.w(TAG, "queryLatestForegroundPackage failed: ${err.message}")
         }.getOrNull()
     }
 
@@ -294,15 +357,30 @@ object AppLockManager {
     }
 
     fun syncServiceState(context: Context, settings: SecuritySettingsState) {
+        val hasUsage = hasUsageStatsPermission(context)
+        val hasOverlay = hasOverlayPermission(context)
         val shouldRun = settings.appLockServiceEnabled &&
             settings.hasPin &&
             settings.lockedAppPackages.isNotEmpty() &&
-            hasUsageStatsPermission(context)
+            hasUsage
 
         val intent = Intent(context, AppLockService::class.java)
         if (shouldRun) {
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            if (!hasOverlay) {
+                Log.w(TAG, "Starting AppLockService without SYSTEM_ALERT_WINDOW; Android 10+ may block overlay launches.")
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+                Log.i(TAG, "AppLockService start requested for ${settings.lockedAppPackages.size} locked app(s).")
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to start AppLockService: ${err.javaClass.simpleName}: ${err.message}")
+            }
         } else {
+            Log.i(
+                TAG,
+                "AppLockService stopped/skipped (enabled=${settings.appLockServiceEnabled}, " +
+                    "hasPin=${settings.hasPin}, lockedCount=${settings.lockedAppPackages.size}, usageAccess=$hasUsage)."
+            )
             runCatching { context.stopService(intent) }
         }
     }
