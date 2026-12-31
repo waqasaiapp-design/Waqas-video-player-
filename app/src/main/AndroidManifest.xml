@@ -123,7 +123,7 @@
                 <data android:mimeType="audio/*" />
             </intent-filter>
 
-            <!-- Receive shared links for the Download Center -->
+            <!-- Receive shared links for the Media Downloader -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -153,9 +153,9 @@
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
 
-        <!-- Foreground dataSync service for authorized media downloads -->
+        <!-- Foreground dataSync service for active media downloads -->
         <service
-            android:name=".downloader.DownloadCenterService"
+            android:name=".downloader.DownloadForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

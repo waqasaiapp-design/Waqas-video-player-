@@ -1,97 +1,120 @@
 package com.example.downloader
 
 import com.example.data.db.DownloadEntity
+import java.util.Locale
 
-enum class DownloadPlatform(val displayName: String, val dbKey: String) {
-    TIKTOK("TikTok", "TIKTOK"),
-    FACEBOOK("Facebook", "FACEBOOK"),
-    INSTAGRAM_VIDEO("Instagram Video", "INSTAGRAM"),
-    YOUTUBE("YouTube", "YOUTUBE"),
-    INSTAGRAM_PHOTO("Instagram Photos", "INSTAGRAM_PHOTO"),
-    DIRECT_VIDEO("Direct Video URL", "DIRECT"),
-    DIRECT_IMAGE("Direct Image URL", "IMAGE_DIRECT"),
-    OTHER("Unknown Link", "OTHER");
+enum class SocialPlatform(
+    val displayName: String,
+    val homeUrl: String,
+    val accentHex: Long
+) {
+    YOUTUBE("YouTube", "https://m.youtube.com/", 0xFFFF2D2D),
+    TIKTOK("TikTok", "https://www.tiktok.com/", 0xFF00F2EA),
+    FACEBOOK("Facebook", "https://m.facebook.com/", 0xFF1877F2),
+    INSTAGRAM("Instagram", "https://www.instagram.com/", 0xFFE1306C),
+    DIRECT("Direct Link", "", 0xFF00E5FF),
+    WEB("Web Page", "", 0xFF3B82F6);
 
     companion object {
-        fun fromDbKey(key: String): DownloadPlatform {
-            return entries.firstOrNull { it.dbKey.equals(key, ignoreCase = true) } ?: OTHER
-        }
+        fun fromStored(value: String): SocialPlatform =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: WEB
     }
 }
 
-enum class DownloadStatus(val dbKey: String) {
-    QUEUED("QUEUED"),
-    DOWNLOADING("DOWNLOADING"),
-    PAUSED("PAUSED"),
-    COMPLETED("COMPLETED"),
-    FAILED("FAILED"),
-    CANCELLED("CANCELLED");
-
-    companion object {
-        fun fromDbKey(key: String): DownloadStatus {
-            return entries.firstOrNull { it.dbKey.equals(key, ignoreCase = true) } ?: FAILED
-        }
-    }
-}
-
-enum class DownloadMediaKind {
+enum class MediaKind {
     VIDEO,
-    IMAGE,
-    UNSUPPORTED
+    PHOTO,
+    AUDIO
+}
+
+enum class DownloadTaskStatus {
+    QUEUED,
+    DOWNLOADING,
+    PAUSED,
+    COMPLETED,
+    FAILED,
+    CANCELLED;
+
+    val isActive: Boolean
+        get() = this == QUEUED || this == DOWNLOADING
+
+    val isFinished: Boolean
+        get() = this == COMPLETED || this == FAILED || this == CANCELLED
+
+    companion object {
+        fun fromStored(value: String): DownloadTaskStatus =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: QUEUED
+    }
 }
 
 enum class DownloaderTab(val label: String) {
     HOME("Home"),
-    ACTIVE("Active"),
-    VIDEOS("Videos"),
-    PHOTOS("IG Photos"),
-    HISTORY("History"),
-    SETTINGS("Settings")
+    BROWSER("Browser"),
+    DOWNLOADS("Downloads")
 }
 
-data class LinkInspectionResult(
-    val inputUrl: String,
-    val resolvedUrl: String,
-    val platform: DownloadPlatform,
-    val mediaKind: DownloadMediaKind,
-    val canDownloadDirectly: Boolean,
+enum class DownloadFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    VIDEOS("Videos"),
+    PHOTOS("Photos")
+}
+
+data class DownloadableMedia(
+    val id: String,
     val title: String,
-    val author: String = "",
-    val fileName: String = "",
-    val mimeType: String = "",
-    val formatLabel: String = "",
-    val resolutionLabel: String = "",
-    val contentLengthBytes: Long = -1L,
-    val supportsRangeResume: Boolean = false,
-    val thumbnailUrl: String? = null,
-    val statusTitle: String,
-    val message: String,
-    val officialAppPackage: String? = null,
-    val officialAppLabel: String? = null
+    val mediaUrl: String,
+    val thumbnailUrl: String = "",
+    val mimeType: String,
+    val qualityLabel: String,
+    val formatLabel: String,
+    val kind: MediaKind,
+    val sizeBytesEstimate: Long = -1L,
+    val headers: Map<String, String> = emptyMap(),
+    val platform: SocialPlatform = SocialPlatform.DIRECT,
+    val pageUrl: String = ""
 )
 
-data class DownloaderSettings(
-    val wifiOnly: Boolean = false,
-    val notificationsEnabled: Boolean = true,
-    val autoRefreshGallery: Boolean = true,
-    val maxConcurrentDownloads: Int = 2
-)
+sealed interface ResolveResult {
+    data class Success(
+        val pageTitle: String,
+        val author: String = "",
+        val thumbnailUrl: String = "",
+        val platform: SocialPlatform,
+        val pageUrl: String,
+        val items: List<DownloadableMedia>,
+        val note: String? = null
+    ) : ResolveResult
 
-data class DownloadRecord(
+    data class NeedsBrowser(
+        val url: String,
+        val platform: SocialPlatform,
+        val title: String = "",
+        val thumbnailUrl: String = "",
+        val reason: String
+    ) : ResolveResult
+
+    data class Error(
+        val message: String,
+        val targetUrl: String? = null,
+        val platform: SocialPlatform = SocialPlatform.WEB
+    ) : ResolveResult
+}
+
+data class DownloadTask(
     val id: String,
     val sourceUrl: String,
     val originalPageUrl: String,
-    val platform: DownloadPlatform,
+    val platform: SocialPlatform,
     val fileName: String,
     val mimeType: String,
     val formatLabel: String,
     val qualityLabel: String,
-    val isImage: Boolean,
-    val saveLocation: String, // MOVIES or PICTURES
+    val kind: MediaKind,
     val totalBytes: Long,
     val downloadedBytes: Long,
     val supportsRangeResume: Boolean,
-    val status: DownloadStatus,
+    val status: DownloadTaskStatus,
     val speedBytesPerSec: Long,
     val etaSeconds: Long,
     val savedUriString: String,
@@ -101,60 +124,67 @@ data class DownloadRecord(
     val updatedAtMs: Long
 ) {
     val progressFraction: Float
-        get() = if (totalBytes > 0L) {
-            (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-        } else if (status == DownloadStatus.COMPLETED) {
-            1f
-        } else {
-            0f
+        get() = when {
+            status == DownloadTaskStatus.COMPLETED -> 1f
+            totalBytes > 0L -> (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
         }
-
-    val progressPercent: Int
-        get() = (progressFraction * 100f).toInt().coerceIn(0, 100)
-
-    val isActive: Boolean
-        get() = status == DownloadStatus.QUEUED ||
-            status == DownloadStatus.DOWNLOADING ||
-            status == DownloadStatus.PAUSED
 }
 
-fun DownloadEntity.toRecord(): DownloadRecord = DownloadRecord(
-    id = id,
-    sourceUrl = sourceUrl,
-    originalPageUrl = originalPageUrl,
-    platform = DownloadPlatform.fromDbKey(platform),
-    fileName = fileName,
-    mimeType = mimeType,
-    formatLabel = formatLabel,
-    qualityLabel = qualityLabel,
-    isImage = mimeType.startsWith("image/", ignoreCase = true) ||
-        saveLocation.equals("PICTURES", ignoreCase = true) ||
-        platform.equals("INSTAGRAM_PHOTO", ignoreCase = true) ||
-        platform.equals("IMAGE_DIRECT", ignoreCase = true),
-    saveLocation = saveLocation,
-    totalBytes = totalBytes,
-    downloadedBytes = downloadedBytes,
-    supportsRangeResume = supportsRangeResume,
-    status = DownloadStatus.fromDbKey(status),
-    speedBytesPerSec = speedBytesPerSec,
-    etaSeconds = etaSeconds,
-    savedUriString = savedUriString,
-    savedAbsolutePath = savedAbsolutePath,
-    errorMessage = errorMessage,
-    createdAtMs = createdAtMs,
-    updatedAtMs = updatedAtMs
+data class DownloadCompletedEvent(
+    val id: String,
+    val fileName: String,
+    val kind: MediaKind,
+    val savedUriString: String
 )
 
+fun DownloadEntity.toTask(): DownloadTask {
+    val inferredKind = when {
+        mimeType.startsWith("image/", ignoreCase = true) ||
+            formatLabel.equals("PHOTO", ignoreCase = true) ||
+            fileName.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "avif") ->
+            MediaKind.PHOTO
+        isAudioOnly || mimeType.startsWith("audio/", ignoreCase = true) ->
+            MediaKind.AUDIO
+        else -> MediaKind.VIDEO
+    }
+    return DownloadTask(
+        id = id,
+        sourceUrl = sourceUrl,
+        originalPageUrl = originalPageUrl,
+        platform = SocialPlatform.fromStored(platform),
+        fileName = fileName,
+        mimeType = mimeType,
+        formatLabel = formatLabel,
+        qualityLabel = qualityLabel,
+        kind = inferredKind,
+        totalBytes = totalBytes,
+        downloadedBytes = downloadedBytes,
+        supportsRangeResume = supportsRangeResume,
+        status = DownloadTaskStatus.fromStored(status),
+        speedBytesPerSec = speedBytesPerSec,
+        etaSeconds = etaSeconds,
+        savedUriString = savedUriString,
+        savedAbsolutePath = savedAbsolutePath,
+        errorMessage = errorMessage,
+        createdAtMs = createdAtMs,
+        updatedAtMs = updatedAtMs
+    )
+}
+
 fun formatByteSize(bytes: Long): String {
-    if (bytes <= 0L) return "Unknown"
-    val kb = 1024.0
-    val mb = kb * 1024.0
-    val gb = mb * 1024.0
-    return when {
-        bytes >= gb -> String.format(java.util.Locale.US, "%.2f GB", bytes / gb)
-        bytes >= mb -> String.format(java.util.Locale.US, "%.1f MB", bytes / mb)
-        bytes >= kb -> String.format(java.util.Locale.US, "%.0f KB", bytes / kb)
-        else -> "$bytes B"
+    if (bytes <= 0L) return "0 B"
+    val units = arrayOf("B", "KB", "MB", "GB")
+    var value = bytes.toDouble()
+    var unitIdx = 0
+    while (value >= 1024.0 && unitIdx < units.lastIndex) {
+        value /= 1024.0
+        unitIdx++
+    }
+    return if (unitIdx == 0) {
+        "${bytes} B"
+    } else {
+        String.format(Locale.US, "%.1f %s", value, units[unitIdx])
     }
 }
 
@@ -165,11 +195,9 @@ fun formatSpeed(bytesPerSec: Long): String {
 
 fun formatEta(seconds: Long): String {
     if (seconds < 0L) return ""
-    val m = seconds / 60L
-    val s = seconds % 60L
     return when {
-        m >= 60L -> "${m / 60L}h ${m % 60L}m left"
-        m > 0L -> "${m}m ${s}s left"
-        else -> "${s}s left"
+        seconds < 60L -> "${seconds}s left"
+        seconds < 3600L -> "${seconds / 60L}m ${seconds % 60L}s left"
+        else -> "${seconds / 3600L}h ${(seconds % 3600L) / 60L}m left"
     }
 }

@@ -176,8 +176,13 @@
     <string name="gallery_today">Today</string>
     <string name="gallery_yesterday">Yesterday</string>
     <string name="gallery_perm_title">Access Your Photos</string>
-    <string name="gallery_perm_desc">Allow photo access to browse all images on your device offline (JPG, JPEG, PNG, WEBP, GIF). Videos are never shown here, and nothing is ever uploaded.</string>
+    <string name="gallery_perm_desc">Allow photo access to browse all images on your device offline (JPG, JPEG, PNG, WEBP, GIF, HEIC). Videos are never shown here, and nothing is ever uploaded.</string>
     <string name="gallery_grant_permission">Allow Photos Access</string>
+    <string name="gallery_partial_title">Limited Photo Access</string>
+    <string name="gallery_partial_desc">Only selected photos are shared with WAQAS right now. Tap Allow All Photos (or choose Allow all in App Settings) to see every photo on your phone.</string>
+    <string name="gallery_partial_banner">Showing selected photos only. Allow all to see your full gallery.</string>
+    <string name="gallery_allow_all">Allow All Photos</string>
+    <string name="gallery_open_settings">Open Settings</string>
     <string name="gallery_empty_title">No Photos Found</string>
     <string name="gallery_empty_desc">No images were found on your device. Tap refresh after adding photos.</string>
     <string name="gallery_empty_favorites">No favorite photos yet. Tap the heart icon in the photo viewer to save photos here.</string>

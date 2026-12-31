@@ -22,6 +22,7 @@ data class PhotoGalleryUiState(
     val selectedTab: GalleryTab = GalleryTab.PHOTOS,
     val selectedAlbum: PhotoAlbum? = null,
     val hasPhotoPermission: Boolean = false,
+    val isPartialAccess: Boolean = false,
     val selectedUris: Set<String> = emptySet(),
     val isMultiSelectActive: Boolean = false,
     val viewerPhotos: List<PhotoItem> = emptyList(),
@@ -80,10 +81,16 @@ class PhotoGalleryViewModel(
         }
     }
 
-    fun onPermissionChanged(granted: Boolean) {
+    fun onPermissionChanged(granted: Boolean, isPartial: Boolean = false) {
         val wasGranted = _uiState.value.hasPhotoPermission
-        _uiState.update { it.copy(hasPhotoPermission = granted) }
-        if (granted && (!wasGranted || allPhotos.value.isEmpty())) {
+        val wasPartial = _uiState.value.isPartialAccess
+        _uiState.update {
+            it.copy(
+                hasPhotoPermission = granted,
+                isPartialAccess = granted && isPartial
+            )
+        }
+        if (granted && (!wasGranted || (wasPartial && !isPartial) || allPhotos.value.isEmpty())) {
             refreshPhotos()
         }
     }

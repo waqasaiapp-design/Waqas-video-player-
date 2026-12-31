@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
@@ -110,9 +111,26 @@ class PlaybackController(
     private var lastSeekDispatchPosMs: Long = -1L
     private var vlcIsSeekable: Boolean = true
     private var currentReport: MediaInspectionReport? = null
+    private var recoveredMediaFile: File? = null
+    private var effectivePlaybackItem: MediaItemModel? = null
+    private var vlcLastAutoSelectedTrackId: Int = -1
     private val diagLines = mutableListOf<String>()
     private val volumeBoostEngine = VolumeBoostEngine()
     private var initialBoostLoaded = false
+
+    private fun clearRecoveredMedia() {
+        val f = recoveredMediaFile
+        recoveredMediaFile = null
+        effectivePlaybackItem = null
+        if (f != null) {
+            runCatching { f.delete() }
+        }
+    }
+
+    private fun playbackItemFor(item: MediaItemModel): MediaItemModel {
+        val eff = effectivePlaybackItem
+        return if (eff != null && eff.id == item.id && eff.fileName == item.fileName) eff else item
+    }
 
     private fun clearSeekGuard() {
         isUserScrubbing = false
@@ -578,9 +596,11 @@ class PlaybackController(
             triedVlcSw = false
             manualEngineSelection = false
             autoSwitchedVideoTrack = false
+            vlcLastAutoSelectedTrackId = -1
             pendingVlcSeekMs = 0L
             pendingVlcStart = null
             currentReport = null
+            clearRecoveredMedia()
             externalCues = emptyList()
             diagLines.clear()
 
@@ -652,11 +672,44 @@ class PlaybackController(
                 return@launch
             }
 
-            val chosenEngine = chooseEngineFor(item, settings.defaultEngine, report)
+            // If an unencrypted real MP4/MKV/MPEG-TS container is appended/hidden inside a wrapper, extract & play it!
+            var activeItemForPlayback = item
+            val embedded = report.embeddedContainer
+            if (embedded != null) {
+                logDiag("Found embedded stream: ${embedded.reason}")
+                _uiState.update { it.copy(statusNotice = "Extracting real video stream (${embedded.containerType})…") }
+                val extractResult = withContext(Dispatchers.IO) {
+                    PlayitSmartMuxerHelper.extractEmbeddedContainer(context, item.uri, embedded)
+                }
+                extractResult.onSuccess { extractedFile ->
+                    recoveredMediaFile = extractedFile
+                    val extMime = when (embedded.containerType) {
+                        "MKV" -> "video/x-matroska"
+                        "WebM" -> "video/webm"
+                        "MPEG-TS" -> "video/mp2t"
+                        else -> "video/mp4"
+                    }
+                    activeItemForPlayback = item.copy(
+                        uriString = Uri.fromFile(extractedFile).toString(),
+                        mimeType = extMime
+                    )
+                    effectivePlaybackItem = activeItemForPlayback
+                    logDiag("Extracted embedded ${embedded.containerType} (${extractedFile.length() / 1024} KB)")
+                }.onFailure { err ->
+                    logDiag("Embedded extraction failed: ${err.message}")
+                }
+            }
+
+            if (_uiState.value.currentItem?.uriString != item.uriString) return@launch
+
+            val chosenEngine = chooseEngineFor(activeItemForPlayback, settings.defaultEngine, report)
             val forceVlcSw = chosenEngine == PlaybackEngine.LIBVLC && settings.decoderMode == DecoderMode.SOFTWARE
-            val wrapperWarning = report.hasPlayitSignature ||
+            val wrapperWarning = (report.hasPlayitSignature && recoveredMediaFile == null) ||
                 (report.hasMultipleVideoTracks && report.videoTracks.any { it.width in 1..900 })
             val autoNotice = when {
+                recoveredMediaFile != null -> "Recovered hidden ${embedded?.containerType ?: "video"} stream automatically"
+                chosenEngine == PlaybackEngine.LIBVLC && settings.defaultEngine == PlaybackEngine.AUTO &&
+                    report.looksLikePlayitDecoyOnly -> "PLAYit Smart-Muxer file detected · trying LibVLC"
                 chosenEngine == PlaybackEngine.LIBVLC && settings.defaultEngine == PlaybackEngine.AUTO &&
                     report.hasPlayitSignature -> "Detected PLAYit metadata · opened with LibVLC"
                 chosenEngine == PlaybackEngine.LIBVLC && settings.defaultEngine == PlaybackEngine.AUTO &&
@@ -679,7 +732,7 @@ class PlaybackController(
             }
 
             repository.markPlayed(item)
-            startItemWithEngine(item, chosenEngine, resumePos, forceSoftware = forceVlcSw)
+            startItemWithEngine(activeItemForPlayback, chosenEngine, resumePos, forceSoftware = forceVlcSw)
         }
     }
 
@@ -733,9 +786,12 @@ class PlaybackController(
             )
         }
 
+        val engineItem = playbackItemFor(item)
         playbackGeneration++
         cancelVlcRunnables()
         vlcHasVout = false
+        autoSwitchedVideoTrack = false
+        vlcLastAutoSelectedTrackId = -1
         val currentGen = playbackGeneration
 
         if (engine == PlaybackEngine.MEDIA3) {
@@ -759,9 +815,9 @@ class PlaybackController(
                 .setAlbumTitle(item.album)
                 .setArtworkUri(item.albumArtUri?.let { Uri.parse(it) })
                 .build()
-            val safeMime = PlaybackFallbackPolicy.resolveMedia3MimeTypeOverride(item.mimeType, item.uri.scheme)
+            val safeMime = PlaybackFallbackPolicy.resolveMedia3MimeTypeOverride(engineItem.mimeType, engineItem.uri.scheme)
             val mediaItem = MediaItem.Builder()
-                .setUri(item.uri)
+                .setUri(engineItem.uri)
                 .setMediaId(item.uriString)
                 .setMimeType(safeMime)
                 .setMediaMetadata(metadata)
@@ -777,13 +833,13 @@ class PlaybackController(
             currentVlcUsingSw = forceSoftware
             // If Compose hasn't mounted VLCVideoLayout yet, defer play() until attachVlcLayout fires!
             if (attachedVlcLayout == null && _uiState.value.isPlayerScreenOpen && !_uiState.value.isAudioOnlyMode) {
-                pendingVlcStart = PendingVlcStart(item, startPosMs, forceSoftware)
+                pendingVlcStart = PendingVlcStart(engineItem, startPosMs, forceSoftware)
                 logDiag("Waiting for VLCVideoLayout surface before starting LibVLC (${if (forceSoftware) "SW" else "HW"})")
                 // Safety fallback: if layout doesn't attach in 800ms (e.g. floating/audio mode), start anyway
                 val runnable = Runnable {
                     if (currentGen != playbackGeneration) return@Runnable
                     val stillPending = pendingVlcStart
-                    if (stillPending != null && stillPending.item.uriString == item.uriString) {
+                    if (stillPending != null && stillPending.item.uriString == engineItem.uriString) {
                         pendingVlcStart = null
                         launchVlcPlayback(stillPending.item, stillPending.startPosMs, stillPending.forceSoftware)
                     }
@@ -792,7 +848,7 @@ class PlaybackController(
                 mainHandler.postDelayed(runnable, 800L)
             } else {
                 pendingVlcStart = null
-                launchVlcPlayback(item, startPosMs, forceSoftware)
+                launchVlcPlayback(engineItem, startPosMs, forceSoftware)
             }
         }
     }
@@ -811,7 +867,11 @@ class PlaybackController(
             runCatching { currentVlcPfd?.close() }
             currentVlcPfd = null
 
-            val readablePath = currentReport?.resolvedReadablePath
+            val readablePath = if (recoveredMediaFile != null) {
+                recoveredMediaFile?.absolutePath
+            } else {
+                currentReport?.resolvedReadablePath
+            }
             val media: Media = when {
                 !readablePath.isNullOrBlank() && runCatching { File(readablePath).canRead() }.getOrDefault(false) -> {
                     logDiag("LibVLC source: readable path ($readablePath)")
@@ -929,7 +989,7 @@ class PlaybackController(
                     append(" · Audio: ${report.audioTracks.joinToString(", ") { it.label }}")
                 }
                 if (report.hasPlayitSignature && !report.hasMultipleVideoTracks) {
-                    append("\nNote: PLAYit proprietary marker found inside this single-track file. The 'Player doesn't support this video format' screen may be recorded inside the file itself.")
+                    append("\nThis file is locked by PLAYit Smart Muxer — only the 'Install PLAYit player' banner is readable without PLAYit's proprietary key. Disable Smart Muxer in VidMate/downloader settings, or trim/re-export the video once inside PLAYit.")
                 }
             }
         }
@@ -1566,6 +1626,7 @@ class PlaybackController(
         vlcIsSeekable = true
         stopExoInternal(releaseLocal = true)
         stopVlcInternal()
+        clearRecoveredMedia()
         sleepTimerJob?.cancel()
         externalCues = emptyList()
         _uiState.update {
@@ -1606,18 +1667,14 @@ class PlaybackController(
     private fun refreshExoTracks() {
         val player = PlaybackService.activePlayer ?: localFallbackExoPlayer ?: return
         val videos = mutableListOf<TrackOption>()
+        val videoCandidates = mutableListOf<VideoTrackCandidate>()
         val audio = mutableListOf<TrackOption>()
         val subs = mutableListOf<TrackOption>()
         var hasVideoGroups = false
         var anyVideoSupported = false
         var hasAudioGroups = false
         var anyAudioSupported = false
-        var selectedVideoPixels = -1L
-        var bestSupportedPixels = -1L
-        var bestSupportedGroup = -1
-        var bestSupportedTrack = -1
-        var bestSupportedW = 0
-        var bestSupportedH = 0
+        var selectedVideoTrackId = ""
 
         player.currentTracks.groups.forEachIndexed { gIdx, group ->
             for (tIdx in 0 until group.length) {
@@ -1632,25 +1689,33 @@ class PlaybackController(
                         val supported = group.isTrackSupported(tIdx)
                         val w = format.width.coerceAtLeast(0)
                         val h = format.height.coerceAtLeast(0)
-                        val pixels = w.toLong() * h.toLong()
+                        val br = format.bitrate.coerceAtLeast(0)
+                        val fps = format.frameRate.coerceAtLeast(0f)
                         val codec = format.sampleMimeType?.substringAfter('/')?.uppercase() ?: "VIDEO"
                         val res = if (w > 0 && h > 0) " · ${w}×${h}" else ""
+                        val kbps = if (br > 0) " · ${br / 1000}kbps" else ""
                         val status = if (!supported) " (Unsupported)" else ""
-                        if (supported) {
-                            anyVideoSupported = true
-                            if (selected) selectedVideoPixels = pixels
-                            if (pixels > bestSupportedPixels) {
-                                bestSupportedPixels = pixels
-                                bestSupportedGroup = gIdx
-                                bestSupportedTrack = tIdx
-                                bestSupportedW = w
-                                bestSupportedH = h
-                            }
-                        }
+                        val trackOptId = "exo_v_${gIdx}_$tIdx"
+                        if (supported) anyVideoSupported = true
+                        if (selected) selectedVideoTrackId = trackOptId
+                        videoCandidates.add(
+                            VideoTrackCandidate(
+                                id = trackOptId,
+                                index = videoCandidates.size,
+                                groupIndex = gIdx,
+                                trackIndex = tIdx,
+                                width = w,
+                                height = h,
+                                bitrate = br,
+                                frameRate = fps,
+                                supported = supported,
+                                codecMime = format.sampleMimeType.orEmpty()
+                            )
+                        )
                         videos.add(
                             TrackOption(
-                                id = "exo_v_${gIdx}_$tIdx",
-                                label = "Video ${videos.size + 1} · $codec$res$status",
+                                id = trackOptId,
+                                label = "Video ${videos.size + 1} · $codec$res$kbps$status",
                                 language = lang,
                                 isSelected = selected,
                                 groupIndex = gIdx,
@@ -1694,17 +1759,22 @@ class PlaybackController(
         val state = _uiState.value
         val item = state.currentItem
         val hasMultiVideo = videos.size > 1
+        val selection = PlayitSmartMuxerHelper.pickBestVideoTrack(videoCandidates)
+        val bestTrackUnsupportedInMedia3 = hasMultiVideo &&
+            selection.bestOverall != null &&
+            !selection.bestOverall.supported
 
         _uiState.update {
             it.copy(
                 videoTracks = videos,
                 audioTracks = audio,
                 subtitleTracks = subs,
-                isProprietaryWrapperWarning = it.isProprietaryWrapperWarning || hasMultiVideo
+                isProprietaryWrapperWarning = it.isProprietaryWrapperWarning || hasMultiVideo || selection.likelyDecoyDetected
             )
         }
 
-        // Auto-fallback to LibVLC if Media3 cannot decode video OR audio tracks, OR missed video track!
+        // Auto-fallback to LibVLC if Media3 cannot decode video OR audio tracks, missed video track,
+        // OR only supports a decoy track while the real movie track needs LibVLC!
         val trackFallback = PlaybackFallbackPolicy.decideAfterMedia3Tracks(
             isVideoItem = item != null && item.isVideo,
             isAudioOnlyMode = state.isAudioOnlyMode,
@@ -1713,7 +1783,8 @@ class PlaybackController(
             hasVideoGroups = hasVideoGroups,
             anyVideoSupported = anyVideoSupported,
             hasAudioGroups = hasAudioGroups,
-            anyAudioSupported = anyAudioSupported
+            anyAudioSupported = anyAudioSupported,
+            bestVideoTrackUnsupportedInMedia3 = bestTrackUnsupportedInMedia3
         )
         if (item != null && trackFallback != null) {
             val pos = player.currentPosition.coerceAtLeast(0L)
@@ -1723,21 +1794,19 @@ class PlaybackController(
             return
         }
 
-        // Auto-switch once to a strictly higher-resolution supported video track
-        // (avoids low-res 768×432 promo Track 0 when a real HD Track 1 exists)
-        if (!autoSwitchedVideoTrack && videos.size > 1 && bestSupportedGroup >= 0 &&
-            selectedVideoPixels in 0L until bestSupportedPixels
-        ) {
+        // Smart auto-switch to the REAL video track (using bitrate + fps + resolution, not just pixels!)
+        val bestSupported = selection.bestSupported
+        if (!autoSwitchedVideoTrack && hasMultiVideo && bestSupported != null && bestSupported.id != selectedVideoTrackId) {
             autoSwitchedVideoTrack = true
-            val targetGroup = player.currentTracks.groups.getOrNull(bestSupportedGroup)
+            val targetGroup = player.currentTracks.groups.getOrNull(bestSupported.groupIndex)
             if (targetGroup != null) {
                 player.trackSelectionParameters = player.trackSelectionParameters
                     .buildUpon()
-                    .setOverrideForType(TrackSelectionOverride(targetGroup.mediaTrackGroup, bestSupportedTrack))
+                    .setOverrideForType(TrackSelectionOverride(targetGroup.mediaTrackGroup, bestSupported.trackIndex))
                     .build()
-                logDiag("Auto-switched video track to ${bestSupportedW}×${bestSupportedH}")
+                logDiag("Auto-switched video track to #${bestSupported.index + 1} (${bestSupported.width}×${bestSupported.height}, ${bestSupported.bitrate / 1000}kbps)")
                 _uiState.update {
-                    it.copy(statusNotice = "Switched to higher-resolution track (${bestSupportedW}×${bestSupportedH})")
+                    it.copy(statusNotice = "Switched to real video track (${bestSupported.width}×${bestSupported.height})")
                 }
             }
         }
@@ -1752,25 +1821,51 @@ class PlaybackController(
         val currentAudio = mp.audioTrack
         val currentSpu = mp.spuTrack
 
-        // Read actual track dimensions from Media.tracks to auto-pick real HD video track over promo slides
-        val mediaVideoDimensions = mutableMapOf<Int, Pair<Int, Int>>()
-        runCatching {
-            val media = mp.media ?: return@runCatching
-            val count = media.trackCount
-            for (i in 0 until count) {
-                val tr = media.getTrack(i)
-                if (tr is IMedia.VideoTrack) {
-                    mediaVideoDimensions[tr.id] = tr.width to tr.height
+        // Read actual track metadata from Media.tracks and ALWAYS release native Media handle
+        val mediaVideoMeta = mutableMapOf<Int, IMedia.VideoTrack>()
+        val media = mp.media
+        try {
+            if (media != null) {
+                val count = media.trackCount
+                for (i in 0 until count) {
+                    val tr = media.getTrack(i)
+                    if (tr is IMedia.VideoTrack) {
+                        mediaVideoMeta[tr.id] = tr
+                    }
                 }
             }
+        } catch (_: Throwable) {
+            // Ignore transient unparsed media reads
+        } finally {
+            runCatching { media?.release() }
         }
 
-        val videos = videoList.filter { it.id >= 0 }.map { tr ->
-            val dim = mediaVideoDimensions[tr.id]
-            val res = if (dim != null && dim.first > 0 && dim.second > 0) " · ${dim.first}×${dim.second}" else ""
+        val candidates = mutableListOf<VideoTrackCandidate>()
+        val videos = videoList.filter { it.id >= 0 }.mapIndexed { idx, tr ->
+            val meta = mediaVideoMeta[tr.id]
+            val w = meta?.width ?: 0
+            val h = meta?.height ?: 0
+            val br = meta?.bitrate ?: 0
+            val fps = if (meta != null && meta.frameRateDen > 0) {
+                meta.frameRateNum.toFloat() / meta.frameRateDen.toFloat()
+            } else 0f
+            candidates.add(
+                VideoTrackCandidate(
+                    id = "vlc_v_${tr.id}",
+                    index = idx,
+                    vlcTrackId = tr.id,
+                    width = w,
+                    height = h,
+                    bitrate = br,
+                    frameRate = fps,
+                    supported = true
+                )
+            )
+            val res = if (w > 0 && h > 0) " · ${w}×${h}" else ""
+            val kbps = if (br > 0) " · ${br / 1000}kbps" else ""
             TrackOption(
                 id = "vlc_v_${tr.id}",
-                label = "${tr.name ?: "Video ${tr.id}"}$res",
+                label = "${tr.name ?: "Video ${idx + 1}"}$res$kbps",
                 language = "",
                 isSelected = tr.id == currentVideo,
                 vlcTrackId = tr.id
@@ -1794,29 +1889,30 @@ class PlaybackController(
                 vlcTrackId = tr.id
             )
         }
+        val selection = PlayitSmartMuxerHelper.pickBestVideoTrack(candidates)
         _uiState.update {
             it.copy(
                 videoTracks = videos,
                 audioTracks = audio,
                 subtitleTracks = subs,
-                isProprietaryWrapperWarning = it.isProprietaryWrapperWarning || videos.size > 1
+                isProprietaryWrapperWarning = it.isProprietaryWrapperWarning || videos.size > 1 || selection.likelyDecoyDetected
             )
         }
 
-        // Auto-switch to highest-resolution video track inside LibVLC as well
-        if (!autoSwitchedVideoTrack && mediaVideoDimensions.size > 1) {
-            val currentDim = mediaVideoDimensions[currentVideo]
-            val currentPixels = if (currentDim != null) currentDim.first.toLong() * currentDim.second.toLong() else 0L
-            val best = mediaVideoDimensions.maxByOrNull { it.value.first.toLong() * it.value.second.toLong() }
-            if (best != null && best.key != currentVideo &&
-                best.value.first.toLong() * best.value.second.toLong() > currentPixels
-            ) {
-                autoSwitchedVideoTrack = true
-                runCatching { mp.videoTrack = best.key }
-                logDiag("LibVLC auto-switched to higher-resolution track (${best.value.first}×${best.value.second})")
-                _uiState.update {
-                    it.copy(statusNotice = "Switched to HD track (${best.value.first}×${best.value.second})")
-                }
+        // Smart auto-switch in LibVLC once metadata is parsed (don't lock out on initial empty track info!)
+        val hasRealMeta = candidates.any { it.pixels > 0L || it.bitrate > 0 || it.frameRate > 0f }
+        val best = selection.bestSupported
+        if (candidates.size > 1 && hasRealMeta && best != null &&
+            best.vlcTrackId >= 0 &&
+            best.vlcTrackId != currentVideo &&
+            vlcLastAutoSelectedTrackId != best.vlcTrackId
+        ) {
+            vlcLastAutoSelectedTrackId = best.vlcTrackId
+            autoSwitchedVideoTrack = true
+            runCatching { mp.videoTrack = best.vlcTrackId }
+            logDiag("LibVLC auto-switched to real video track #${best.index + 1} (${best.width}×${best.height}, ${best.bitrate / 1000}kbps)")
+            _uiState.update {
+                it.copy(statusNotice = "Switched to real video track (${if (best.width > 0) "${best.width}×${best.height}" else "Track ${best.index + 1}"})")
             }
         }
     }
@@ -1891,6 +1987,7 @@ class PlaybackController(
         sleepTimerJob?.cancel()
         volumeBoostEngine.releaseAudioEffects()
         stopVlcInternal()
+        clearRecoveredMedia()
         runCatching {
             vlcPlayer?.release()
             libVlc?.release()

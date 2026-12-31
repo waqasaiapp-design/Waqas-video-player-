@@ -110,7 +110,8 @@ object PlaybackFallbackPolicy {
         hasVideoGroups: Boolean,
         anyVideoSupported: Boolean,
         hasAudioGroups: Boolean,
-        anyAudioSupported: Boolean
+        anyAudioSupported: Boolean,
+        bestVideoTrackUnsupportedInMedia3: Boolean = false
     ): FallbackDecision.SwitchEngine? {
         if (!isVideoItem || isAudioOnlyMode || manualSelection || triedVlcHw) return null
         return when {
@@ -119,6 +120,12 @@ object PlaybackFallbackPolicy {
                 forceSoftware = false,
                 notice = "Unsupported video codec in Media3 · switching to LibVLC…",
                 logReason = "Media3 reports all video tracks unsupported -> switching to LibVLC (HW)"
+            )
+            hasVideoGroups && bestVideoTrackUnsupportedInMedia3 -> FallbackDecision.SwitchEngine(
+                target = PlaybackEngine.LIBVLC,
+                forceSoftware = false,
+                notice = "Main video track needs LibVLC decoder · switching…",
+                logReason = "Media3 supports a secondary/decoy track but NOT the best video track -> switching to LibVLC (HW)"
             )
             !hasVideoGroups && hasAudioGroups -> FallbackDecision.SwitchEngine(
                 target = PlaybackEngine.LIBVLC,

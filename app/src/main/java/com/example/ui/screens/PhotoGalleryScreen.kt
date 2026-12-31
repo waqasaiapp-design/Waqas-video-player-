@@ -100,6 +100,7 @@ fun PhotoGalleryScreen(
     isScanning: Boolean,
     onCloseGallery: () -> Unit,
     onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onRefresh: () -> Unit,
     onSelectTab: (GalleryTab) -> Unit,
     onOpenAlbum: (PhotoAlbum?) -> Unit,
@@ -306,28 +307,76 @@ fun PhotoGalleryScreen(
                 )
             }
 
-            // Permission prompt card when READ_MEDIA_IMAGES not granted
+            // Permission prompt card when neither full nor partial photo access is granted
             if (!uiState.hasPhotoPermission) {
                 GalleryEmptyOrPermissionView(
                     title = stringResource(R.string.gallery_perm_title),
                     subtitle = stringResource(R.string.gallery_perm_desc),
                     actionLabel = stringResource(R.string.gallery_grant_permission),
                     onAction = onRequestPermission,
+                    secondaryLabel = stringResource(R.string.gallery_open_settings),
+                    onSecondaryAction = onOpenSettings,
                     modifier = Modifier.weight(1f)
                 )
                 return@Column
             }
 
+            // Android 14–16 Limited Access banner (so users immediately know why all mobile photos aren't visible)
+            if (uiState.isPartialAccess && visiblePhotos.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("gallery_partial_access_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.gallery_partial_banner),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("gallery_partial_allow_all_btn")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.gallery_allow_all),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+                }
+            }
+
             // ALBUMS TAB (separate Albums section highlighting Camera, Screenshots, Downloads, WhatsApp Images)
             if (activeAlbum == null && uiState.selectedTab == GalleryTab.ALBUMS) {
                 if (albums.isEmpty()) {
-                    GalleryEmptyOrPermissionView(
-                        title = stringResource(R.string.gallery_tab_albums),
-                        subtitle = stringResource(R.string.gallery_empty_albums),
-                        actionLabel = stringResource(R.string.action_refresh),
-                        onAction = onRefresh,
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (uiState.isPartialAccess) {
+                        GalleryEmptyOrPermissionView(
+                            title = stringResource(R.string.gallery_partial_title),
+                            subtitle = stringResource(R.string.gallery_partial_desc),
+                            actionLabel = stringResource(R.string.gallery_allow_all),
+                            onAction = onRequestPermission,
+                            secondaryLabel = stringResource(R.string.gallery_open_settings),
+                            onSecondaryAction = onOpenSettings,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        GalleryEmptyOrPermissionView(
+                            title = stringResource(R.string.gallery_tab_albums),
+                            subtitle = stringResource(R.string.gallery_empty_albums),
+                            actionLabel = stringResource(R.string.action_refresh),
+                            onAction = onRefresh,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(2),
@@ -349,23 +398,39 @@ fun PhotoGalleryScreen(
 
             // PHOTOS / FAVORITES / ALBUM DRILL-DOWN (3-column grid grouped by date)
             if (visiblePhotos.isEmpty()) {
-                GalleryEmptyOrPermissionView(
-                    title = if (uiState.selectedTab == GalleryTab.FAVORITES) {
-                        stringResource(R.string.gallery_tab_favorites)
-                    } else {
-                        stringResource(R.string.gallery_empty_title)
-                    },
-                    subtitle = if (uiState.selectedTab == GalleryTab.FAVORITES) {
-                        stringResource(R.string.gallery_empty_favorites)
-                    } else {
-                        stringResource(R.string.gallery_empty_desc)
-                    },
-                    actionLabel = if (uiState.selectedTab == GalleryTab.PHOTOS) {
-                        stringResource(R.string.action_refresh)
-                    } else null,
-                    onAction = if (uiState.selectedTab == GalleryTab.PHOTOS) onRefresh else null,
-                    modifier = Modifier.weight(1f)
-                )
+                when {
+                    uiState.isPartialAccess && uiState.selectedTab != GalleryTab.FAVORITES -> {
+                        GalleryEmptyOrPermissionView(
+                            title = stringResource(R.string.gallery_partial_title),
+                            subtitle = stringResource(R.string.gallery_partial_desc),
+                            actionLabel = stringResource(R.string.gallery_allow_all),
+                            onAction = onRequestPermission,
+                            secondaryLabel = stringResource(R.string.gallery_open_settings),
+                            onSecondaryAction = onOpenSettings,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    uiState.selectedTab == GalleryTab.FAVORITES -> {
+                        GalleryEmptyOrPermissionView(
+                            title = stringResource(R.string.gallery_tab_favorites),
+                            subtitle = stringResource(R.string.gallery_empty_favorites),
+                            actionLabel = null,
+                            onAction = null,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    else -> {
+                        GalleryEmptyOrPermissionView(
+                            title = stringResource(R.string.gallery_empty_title),
+                            subtitle = stringResource(R.string.gallery_empty_desc),
+                            actionLabel = stringResource(R.string.action_refresh),
+                            onAction = onRefresh,
+                            secondaryLabel = stringResource(R.string.gallery_open_settings),
+                            onSecondaryAction = onOpenSettings,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
@@ -633,6 +698,8 @@ private fun GalleryEmptyOrPermissionView(
     subtitle: String,
     actionLabel: String?,
     onAction: (() -> Unit)?,
+    secondaryLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -676,6 +743,15 @@ private fun GalleryEmptyOrPermissionView(
                 modifier = Modifier.testTag("gallery_empty_action_btn")
             ) {
                 Text(actionLabel)
+            }
+        }
+        if (secondaryLabel != null && onSecondaryAction != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            TextButton(
+                onClick = onSecondaryAction,
+                modifier = Modifier.testTag("gallery_open_settings_btn")
+            ) {
+                Text(secondaryLabel)
             }
         }
     }

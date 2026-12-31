@@ -5,13 +5,13 @@ import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,32 +25,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadForOffline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.OndemandVideo
-import androidx.compose.material.icons.rounded.PhotoCamera
-import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,73 +62,50 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import com.example.downloader.DownloadPlatform
-import com.example.downloader.DownloadRecord
-import com.example.downloader.DownloadStatus
+import com.example.downloader.DownloadTask
+import com.example.downloader.DownloadTaskStatus
+import com.example.downloader.DownloadableMedia
 import com.example.downloader.DownloaderTab
 import com.example.downloader.DownloaderViewModel
-import com.example.downloader.LinkInspectionResult
+import com.example.downloader.MediaKind
+import com.example.downloader.ResolveResult
+import com.example.downloader.SocialPlatform
 import com.example.downloader.formatByteSize
-import com.example.ui.theme.AzureBlue
-import com.example.ui.theme.CinemaAmber
-import com.example.ui.theme.CyanContainer
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.ObsidianCanvas
-import com.example.ui.theme.SlateContainer
-import com.example.ui.theme.SlateContainerHigh
-import com.example.ui.theme.SlateOutline
-import com.example.ui.theme.SlateSurface
-import kotlinx.coroutines.delay
 
 @Composable
 fun DownloaderScreen(
     viewModel: DownloaderViewModel,
-    onPlayDownloadedVideo: (Uri, String) -> Unit,
-    onShareDownloadedFile: (Uri, String, String) -> Unit,
-    onBack: () -> Unit
+    onPlayVideo: (Uri, String) -> Unit,
+    onOpenPhotosGallery: () -> Unit,
+    onShareMedia: (Uri, String, String) -> Unit,
+    onBack: () -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val allDownloads by viewModel.downloads.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+    val activeCount = tasks.count { it.status.isActive }
+    val context = LocalContext.current
 
-    val activeDownloads = remember(allDownloads) { allDownloads.filter { it.isActive } }
-    val completedVideos = remember(allDownloads) {
-        allDownloads.filter { it.status == DownloadStatus.COMPLETED && !it.isImage }
-    }
-    val completedPhotos = remember(allDownloads) {
-        allDownloads.filter { it.status == DownloadStatus.COMPLETED && it.isImage }
-    }
-    val historyItems = remember(allDownloads) {
-        allDownloads.filter {
-            it.status == DownloadStatus.COMPLETED ||
-                it.status == DownloadStatus.FAILED ||
-                it.status == DownloadStatus.CANCELLED
-        }
-    }
-
-    LaunchedEffect(uiState.statusMessage) {
-        if (uiState.statusMessage != null) {
-            delay(3200L)
-            viewModel.clearMessages()
+    LaunchedEffect(uiState.snackbarMessage) {
+        uiState.snackbarMessage?.let {
+            onShowMessage(it)
+            viewModel.clearSnackbar()
         }
     }
 
@@ -140,365 +117,329 @@ fun DownloaderScreen(
         }
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(ObsidianCanvas, SlateSurface, ObsidianCanvas)
-                )
-            )
+            .background(MaterialTheme.colorScheme.background)
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Premium MX-inspired Hero Header
-            DownloaderHeader(
-                activeCount = activeDownloads.size,
-                onOpenActive = { viewModel.selectTab(DownloaderTab.ACTIVE) }
-            )
-
-            // 6-Tab Pill Strip
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                DownloaderTab.entries.forEach { tab ->
-                    val count = when (tab) {
-                        DownloaderTab.ACTIVE -> activeDownloads.size
-                        DownloaderTab.VIDEOS -> completedVideos.size
-                        DownloaderTab.PHOTOS -> completedPhotos.size
-                        DownloaderTab.HISTORY -> historyItems.size
-                        else -> 0
-                    }
-                    val selected = uiState.activeTab == tab
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (selected) ElectricCyan else SlateContainer,
-                        modifier = Modifier
-                            .border(
-                                width = 1.dp,
-                                color = if (selected) ElectricCyan else SlateOutline.copy(alpha = 0.65f),
-                                shape = RoundedCornerShape(14.dp)
-                            )
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { viewModel.selectTab(tab) }
-                            .testTag("dl_tab_${tab.name.lowercase()}")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (selected) ObsidianCanvas else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1
-                            )
-                            if (count > 0) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (selected) ObsidianCanvas.copy(alpha = 0.2f) else CyanContainer
-                                ) {
-                                    Text(
-                                        text = count.toString(),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = if (selected) ObsidianCanvas else ElectricCyan,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // Active Tab Content
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (uiState.activeTab) {
-                    DownloaderTab.HOME -> {
-                        DownloaderHomeTab(
-                            urlInput = uiState.urlInput,
-                            detectedPlatform = uiState.detectedPlatform,
-                            selectedPlatformHint = uiState.selectedPlatformHint,
-                            preferPhotoMode = uiState.preferPhotoMode,
-                            isChecking = uiState.isCheckingLink,
-                            inspection = uiState.inspectionResult,
-                            errorMessage = uiState.errorMessage,
-                            onUrlChange = { viewModel.updateUrlInput(it) },
-                            onClearUrl = { viewModel.clearInput() },
-                            onSelectPlatform = { viewModel.selectPlatformCard(it) },
-                            onCheckLink = { viewModel.checkLink() },
-                            onDownloadNow = { viewModel.startDownloadFromPreview() },
-                            onOpenOfficial = { url, pkg -> viewModel.openOfficialAppOrBrowser(url, pkg) }
-                        )
-                    }
-
-                    DownloaderTab.ACTIVE -> {
-                        ActiveDownloadsTab(
-                            items = activeDownloads,
-                            onPause = { viewModel.pauseDownload(it) },
-                            onResume = { viewModel.resumeDownload(it) },
-                            onCancel = { viewModel.cancelDownload(it) },
-                            onRetry = { viewModel.retryDownload(it) },
-                            onGoHome = { viewModel.selectTab(DownloaderTab.HOME) }
-                        )
-                    }
-
-                    DownloaderTab.VIDEOS -> {
-                        CompletedVideosTab(
-                            items = completedVideos,
-                            onPlay = onPlayDownloadedVideo,
-                            onShare = onShareDownloadedFile,
-                            onDelete = { id -> viewModel.deleteDownload(id, deleteFile = true) },
-                            onGoHome = { viewModel.selectTab(DownloaderTab.HOME) }
-                        )
-                    }
-
-                    DownloaderTab.PHOTOS -> {
-                        InstagramPhotosTab(
-                            items = completedPhotos,
-                            onShare = onShareDownloadedFile,
-                            onDelete = { id -> viewModel.deleteDownload(id, deleteFile = true) },
-                            onGoHome = { viewModel.selectTab(DownloaderTab.HOME) }
-                        )
-                    }
-
-                    DownloaderTab.HISTORY -> {
-                        DownloadHistoryTab(
-                            items = historyItems,
-                            onRetry = { viewModel.retryDownload(it) },
-                            onDelete = { id -> viewModel.deleteDownload(id, deleteFile = false) },
-                            onClearAll = { viewModel.clearHistory() }
-                        )
-                    }
-
-                    DownloaderTab.SETTINGS -> {
-                        DownloaderSettingsTab(
-                            settings = settings,
-                            onWifiOnlyChange = { viewModel.setWifiOnly(it) },
-                            onNotificationsChange = { viewModel.setNotificationsEnabled(it) },
-                            onAutoRefreshChange = { viewModel.setAutoRefreshGallery(it) },
-                            onMaxConcurrentChange = { viewModel.setMaxConcurrent(it) }
-                        )
-                    }
-                }
-            }
-        }
-
-        // Toast Feedback Banner
-        AnimatedVisibility(
-            visible = uiState.statusMessage != null,
-            enter = fadeIn() + slideInVertically { it / 2 },
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = 18.dp, vertical = 14.dp)
-        ) {
-            uiState.statusMessage?.let { msg ->
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = SlateContainerHigh,
-                    shadowElevation = 8.dp,
-                    modifier = Modifier.border(1.dp, ElectricCyan.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
-                        Text(msg, style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DownloaderHeader(
-    activeCount: Int,
-    onOpenActive: () -> Unit
-) {
-    Surface(
-        color = Color.Transparent,
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                Brush.horizontalGradient(
-                    listOf(CyanContainer.copy(alpha = 0.45f), SlateContainer.copy(alpha = 0.35f), Color.Transparent)
-                )
-            )
-    ) {
+        // Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        Brush.linearGradient(listOf(ElectricCyan, AzureBlue))
-                    ),
-                contentAlignment = Alignment.Center
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.testTag("downloader_back_button")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.CloudDownload,
-                    contentDescription = "Download Center",
-                    tint = ObsidianCanvas,
-                    modifier = Modifier.size(26.dp)
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back"
                 )
             }
-            Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Download Center",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    text = "Media Downloader",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "WAQAS VIDEO PLAYER · WAQAS POS SOFTWARE",
+                    text = "Videos • Reels • Photos • Direct Links",
                     style = MaterialTheme.typography.labelSmall,
-                    color = ElectricCyan,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
-            if (activeCount > 0) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (activeCount > 0) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable { viewModel.selectTab(DownloaderTab.DOWNLOADS) }
+                    .testTag("downloader_active_badge")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DownloadForOffline,
+                        contentDescription = null,
+                        tint = if (activeCount > 0) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (activeCount > 0) "$activeCount Active" else "${tasks.size} Saved",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (activeCount > 0) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+            }
+        }
+
+        // Sleek 3-tab segmented switcher
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            DownloaderTab.entries.forEach { tab ->
+                val selected = uiState.activeTab == tab
+                val label = when (tab) {
+                    DownloaderTab.HOME -> "Home"
+                    DownloaderTab.BROWSER -> "Browser"
+                    DownloaderTab.DOWNLOADS -> if (activeCount > 0) "Downloads ($activeCount)" else "Downloads"
+                }
+                val icon = when (tab) {
+                    DownloaderTab.HOME -> Icons.Rounded.AutoAwesome
+                    DownloaderTab.BROWSER -> Icons.Rounded.Language
+                    DownloaderTab.DOWNLOADS -> Icons.Rounded.Download
+                }
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = CyanContainer,
+                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
                     modifier = Modifier
-                        .border(1.dp, ElectricCyan.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .weight(1f)
+                        .height(48.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onOpenActive)
+                        .clickable { viewModel.selectTab(tab) }
+                        .testTag("downloader_tab_${tab.name.lowercase()}")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.Center
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
-                        Text("$activeCount", color = ElectricCyan, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
+            }
+        }
+
+        // Active Tab Body
+        Box(modifier = Modifier.weight(1f)) {
+            when (uiState.activeTab) {
+                DownloaderTab.HOME -> DownloaderHomeContent(
+                    urlInput = uiState.urlInput,
+                    isResolving = uiState.isResolving,
+                    resolveResult = uiState.resolveResult,
+                    recentTasks = tasks.take(4),
+                    onUrlChange = viewModel::updateUrlInput,
+                    onPasteClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                        if (pasted.isNotEmpty()) {
+                            viewModel.updateUrlInput(pasted)
+                            viewModel.resolveUrl(pasted)
+                        } else {
+                            viewModel.showMessage("Clipboard is empty.")
+                        }
+                    },
+                    onClearClick = viewModel::clearResult,
+                    onFetchClick = { viewModel.resolveUrl() },
+                    onOpenPlatform = viewModel::openPlatformInBrowser,
+                    onOpenUrlInBrowser = viewModel::openUrlInBrowser,
+                    onDownloadOne = viewModel::enqueueDownload,
+                    onDownloadAll = viewModel::enqueueAll,
+                    onOpenDownloadsTab = { viewModel.selectTab(DownloaderTab.DOWNLOADS) },
+                    onPlayVideo = onPlayVideo,
+                    onOpenPhotosGallery = onOpenPhotosGallery
+                )
+
+                DownloaderTab.BROWSER -> SmartBrowserTab(
+                    initialUrl = uiState.browserUrl,
+                    requestNonce = uiState.browserRequestNonce,
+                    browserTitle = uiState.browserTitle,
+                    progress = uiState.browserProgress,
+                    detectedMedia = uiState.detectedBrowserMedia,
+                    onMetaChanged = viewModel::updateBrowserMeta,
+                    onMediaDetected = viewModel::onBrowserMediaDetected,
+                    onClearDetected = viewModel::clearDetectedBrowserMedia,
+                    onDownloadItem = viewModel::enqueueDownload,
+                    onDownloadAll = viewModel::enqueueAll,
+                    onShowMessage = onShowMessage
+                )
+
+                DownloaderTab.DOWNLOADS -> DownloadsQueueTab(
+                    tasks = tasks,
+                    selectedFilter = uiState.selectedFilter,
+                    onSelectFilter = viewModel::selectFilter,
+                    onPause = viewModel::pauseDownload,
+                    onResume = viewModel::resumeDownload,
+                    onCancel = viewModel::cancelDownload,
+                    onDelete = viewModel::deleteTask,
+                    onClearFinished = viewModel::clearFinished,
+                    onPlayVideo = onPlayVideo,
+                    onOpenPhotosGallery = onOpenPhotosGallery,
+                    onShareMedia = onShareMedia,
+                    onGoHome = { viewModel.selectTab(DownloaderTab.HOME) }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun DownloaderHomeTab(
+private fun DownloaderHomeContent(
     urlInput: String,
-    detectedPlatform: DownloadPlatform,
-    selectedPlatformHint: DownloadPlatform?,
-    preferPhotoMode: Boolean,
-    isChecking: Boolean,
-    inspection: LinkInspectionResult?,
-    errorMessage: String?,
+    isResolving: Boolean,
+    resolveResult: ResolveResult?,
+    recentTasks: List<DownloadTask>,
     onUrlChange: (String) -> Unit,
-    onClearUrl: () -> Unit,
-    onSelectPlatform: (DownloadPlatform) -> Unit,
-    onCheckLink: () -> Unit,
-    onDownloadNow: () -> Unit,
-    onOpenOfficial: (String, String?) -> Unit
+    onPasteClick: () -> Unit,
+    onClearClick: () -> Unit,
+    onFetchClick: () -> Unit,
+    onOpenPlatform: (SocialPlatform) -> Unit,
+    onOpenUrlInBrowser: (String) -> Unit,
+    onDownloadOne: (DownloadableMedia) -> Unit,
+    onDownloadAll: (List<DownloadableMedia>) -> Unit,
+    onOpenDownloadsTab: () -> Unit,
+    onPlayVideo: (Uri, String) -> Unit,
+    onOpenPhotosGallery: () -> Unit
 ) {
-    val context = LocalContext.current
-    val keyboard = LocalSoftwareKeyboardController.current
-
-    fun pasteFromClipboard() {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
-        if (clip.isNotEmpty()) {
-            onUrlChange(clip)
-        }
-    }
+    val primaryGlow = MaterialTheme.colorScheme.primary
+    val secondaryGlow = MaterialTheme.colorScheme.secondary
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 100.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Large Link Input Card
+        // Atmospheric Hero Card with URL Fetch Bar
         item {
             Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = SlateContainer,
-                tonalElevation = 2.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, ElectricCyan.copy(alpha = 0.35f), RoundedCornerShape(22.dp))
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(primaryGlow.copy(alpha = 0.22f), Color.Transparent),
+                                    center = Offset(size.width * 0.9f, size.height * 0.08f),
+                                    radius = size.width * 0.65f
+                                )
+                            )
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(secondaryGlow.copy(alpha = 0.16f), Color.Transparent),
+                                    center = Offset(size.width * 0.1f, size.height * 0.95f),
+                                    radius = size.width * 0.55f
+                                )
+                            )
+                        }
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = if (preferPhotoMode) "Paste Instagram Photo / Image URL" else "Paste Video or Image Link",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                        )
-                        if (detectedPlatform != DownloadPlatform.OTHER) {
-                            PlatformBadgePill(platform = detectedPlatform)
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(primaryGlow, secondaryGlow)
+                                    )
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                tint = Color(0xFF001F26),
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Save Videos & Photos",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Paste a link from TikTok, Instagram, Facebook, YouTube or any direct URL.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
 
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = onUrlChange,
-                        placeholder = {
-                            Text(
-                                text = if (preferPhotoMode) {
-                                    "https://... (.jpg / .jpeg / .png or Instagram link)"
-                                } else {
-                                    "Paste TikTok, Facebook, Instagram, YouTube, or direct URL…"
-                                },
-                                maxLines = 2
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, tint = ElectricCyan) },
-                        trailingIcon = {
-                            if (urlInput.isNotEmpty()) {
-                                IconButton(onClick = onClearUrl, modifier = Modifier.testTag("dl_clear_url_btn")) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Clear link")
-                                }
-                            }
-                        },
-                        singleLine = false,
-                        maxLines = 3,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ElectricCyan,
-                            unfocusedBorderColor = SlateOutline,
-                            focusedContainerColor = ObsidianCanvas.copy(alpha = 0.6f),
-                            unfocusedContainerColor = ObsidianCanvas.copy(alpha = 0.4f)
-                        ),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = ImeAction.Search
-                        ),
-                        keyboardActions = KeyboardActions(onSearch = {
-                            keyboard?.hide()
-                            onCheckLink()
-                        }),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("dl_url_input")
+                            .testTag("downloader_url_input"),
+                        placeholder = { Text("Paste link here (https://...)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest
+                        ),
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        trailingIcon = {
+                            if (urlInput.isNotBlank()) {
+                                IconButton(
+                                    onClick = onClearClick,
+                                    modifier = Modifier.testTag("downloader_clear_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Clear link"
+                                    )
+                                }
+                            }
+                        }
                     )
 
                     Row(
@@ -506,287 +447,245 @@ private fun DownloaderHomeTab(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { pasteFromClipboard() },
+                            onClick = onPasteClick,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .height(48.dp)
-                                .testTag("dl_paste_btn")
+                                .testTag("downloader_paste_button")
                         ) {
-                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Paste")
                         }
                         Button(
-                            onClick = {
-                                keyboard?.hide()
-                                onCheckLink()
-                            },
-                            enabled = !isChecking && urlInput.isNotBlank(),
+                            onClick = onFetchClick,
+                            enabled = !isResolving,
                             shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = ElectricCyan,
-                                contentColor = ObsidianCanvas
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
                             ),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
-                                .testTag("dl_check_link_btn")
+                                .testTag("downloader_fetch_button")
                         ) {
-                            if (isChecking) {
+                            if (isResolving) {
                                 CircularProgressIndicator(
-                                    color = ObsidianCanvas,
+                                    modifier = Modifier.size(18.dp),
                                     strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Analyzing...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Checking…", fontWeight = FontWeight.Bold)
-                            } else {
-                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Check Link", fontWeight = FontWeight.Bold)
+                                Text("Fetch Media", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
-
-                    // Primary Download button (active ONLY after verified authorized inspection)
-                    Button(
-                        onClick = onDownloadNow,
-                        enabled = inspection?.canDownloadDirectly == true && !isChecking,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AzureBlue,
-                            contentColor = Color.White,
-                            disabledContainerColor = SlateContainerHigh,
-                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("dl_download_btn")
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (inspection?.canDownloadDirectly == true) {
-                                if (inspection.mediaKind == com.example.downloader.DownloadMediaKind.IMAGE) "Download Original Photo"
-                                else "Download Video"
-                            } else {
-                                "Download (Check Authorized Link First)"
-                            },
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
                 }
             }
         }
 
-        // Animated Inspection Preview Card
+        // Resolution Result Card
         item {
             AnimatedVisibility(
-                visible = inspection != null,
-                enter = fadeIn() + slideInVertically { it / 4 },
-                exit = fadeOut()
+                visible = resolveResult != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
             ) {
-                inspection?.let { res ->
-                    InspectionPreviewCard(
-                        result = res,
-                        onDownload = onDownloadNow,
-                        onOpenOfficial = onOpenOfficial
+                when (resolveResult) {
+                    is ResolveResult.Success -> ResolvedMediaCard(
+                        result = resolveResult,
+                        onDownloadOne = onDownloadOne,
+                        onDownloadAll = onDownloadAll,
+                        onOpenInBrowser = { onOpenUrlInBrowser(resolveResult.pageUrl) }
                     )
+                    is ResolveResult.NeedsBrowser -> NeedsBrowserCard(
+                        result = resolveResult,
+                        onOpenInBrowser = { onOpenUrlInBrowser(resolveResult.url) }
+                    )
+                    is ResolveResult.Error -> ErrorResultCard(
+                        result = resolveResult,
+                        onOpenInBrowser = resolveResult.targetUrl?.let { target ->
+                            { onOpenUrlInBrowser(target) }
+                        }
+                    )
+                    null -> Unit
                 }
             }
         }
 
-        // Clear inline error message when no preview card is showing
-        if (errorMessage != null && inspection == null) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = SlateContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, ErrorRed.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(20.dp))
-                        Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = ErrorRed)
-                    }
-                }
-            }
-        }
-
-        // Platform Cards Section
-        item {
-            Text(
-                text = "Supported Platforms",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
+        // 4 Branded Platform Quick Launch Tiles
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    PlatformCard(
-                        title = "TikTok",
-                        subtitle = "Public / Creator Save",
-                        icon = Icons.Rounded.MusicNote,
-                        accent = ElectricCyan,
-                        selected = selectedPlatformHint == DownloadPlatform.TIKTOK,
-                        onClick = { onSelectPlatform(DownloadPlatform.TIKTOK) },
-                        modifier = Modifier.weight(1f).testTag("dl_card_tiktok")
-                    )
-                    PlatformCard(
-                        title = "Facebook",
-                        subtitle = "Authorized Public",
-                        icon = Icons.Rounded.Share,
-                        accent = AzureBlue,
-                        selected = selectedPlatformHint == DownloadPlatform.FACEBOOK,
-                        onClick = { onSelectPlatform(DownloadPlatform.FACEBOOK) },
-                        modifier = Modifier.weight(1f).testTag("dl_card_facebook")
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    PlatformCard(
-                        title = "Instagram",
-                        subtitle = "Reels & Videos",
-                        icon = Icons.Rounded.PlayCircle,
-                        accent = Color(0xFFFF5C8A),
-                        selected = selectedPlatformHint == DownloadPlatform.INSTAGRAM_VIDEO,
-                        onClick = { onSelectPlatform(DownloadPlatform.INSTAGRAM_VIDEO) },
-                        modifier = Modifier.weight(1f).testTag("dl_card_instagram")
-                    )
-                    PlatformCard(
-                        title = "YouTube",
-                        subtitle = "Official App Only",
-                        icon = Icons.Rounded.OndemandVideo,
-                        accent = ErrorRed,
-                        selected = selectedPlatformHint == DownloadPlatform.YOUTUBE,
-                        onClick = { onSelectPlatform(DownloadPlatform.YOUTUBE) },
-                        modifier = Modifier.weight(1f).testTag("dl_card_youtube")
-                    )
-                }
-                // Dedicated Instagram Photos Card
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = SlateContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(
-                            width = if (selectedPlatformHint == DownloadPlatform.INSTAGRAM_PHOTO || preferPhotoMode) 1.5.dp else 1.dp,
-                            color = if (selectedPlatformHint == DownloadPlatform.INSTAGRAM_PHOTO || preferPhotoMode) ElectricCyan else SlateOutline.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(18.dp)
-                        )
-                        .clip(RoundedCornerShape(18.dp))
-                        .clickable { onSelectPlatform(DownloadPlatform.INSTAGRAM_PHOTO) }
-                        .testTag("dl_card_instagram_photos")
+                Text(
+                    text = "Browse & Capture Live",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(Color(0xFFFF5C8A).copy(alpha = 0.14f), ElectricCyan.copy(alpha = 0.10f), Color.Transparent)
-                                )
-                            )
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    PlatformTile(
+                        platform = SocialPlatform.TIKTOK,
+                        subtitle = "Videos & Slides",
+                        icon = Icons.Rounded.MusicNote,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onOpenPlatform(SocialPlatform.TIKTOK) }
+                    )
+                    PlatformTile(
+                        platform = SocialPlatform.INSTAGRAM,
+                        subtitle = "Reels & Photos",
+                        icon = Icons.Rounded.CameraAlt,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onOpenPlatform(SocialPlatform.INSTAGRAM) }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PlatformTile(
+                        platform = SocialPlatform.FACEBOOK,
+                        subtitle = "Reels & Watch",
+                        icon = Icons.Rounded.Public,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onOpenPlatform(SocialPlatform.FACEBOOK) }
+                    )
+                    PlatformTile(
+                        platform = SocialPlatform.YOUTUBE,
+                        subtitle = "Watch & Detect",
+                        icon = Icons.Rounded.VideoLibrary,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onOpenPlatform(SocialPlatform.YOUTUBE) }
+                    )
+                }
+            }
+        }
+
+        // Recent Downloads Strip
+        if (recentTasks.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Recent Downloads",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = onOpenDownloadsTab,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.height(48.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0xFFFF5C8A).copy(alpha = 0.2f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = Color(0xFFFF5C8A), modifier = Modifier.size(26.dp))
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Instagram Photos Downloader",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                            )
-                            Text(
-                                text = "Original JPG / JPEG / PNG → Pictures/WAQAS INSTAGRAM PHOTOS",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Icon(Icons.Rounded.Image, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(22.dp))
+                        Text("View All")
+                    }
+                }
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    recentTasks.forEach { task ->
+                        RecentTaskRow(
+                            task = task,
+                            onClick = {
+                                if (task.status == DownloadTaskStatus.COMPLETED && task.savedUriString.isNotBlank()) {
+                                    if (task.kind == MediaKind.PHOTO) {
+                                        onOpenPhotosGallery()
+                                    } else {
+                                        onPlayVideo(Uri.parse(task.savedUriString), task.mimeType)
+                                    }
+                                } else {
+                                    onOpenDownloadsTab()
+                                }
+                            }
+                        )
                     }
                 }
             }
         }
 
-        // Honest Platform Policy Note
+        // Friendly & Honest Info Footer
         item {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = SlateContainer,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, SlateOutline.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Icon(Icons.Rounded.Shield, contentDescription = null, tint = AzureBlue, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "Honest Download Policy: Direct authorized video (.mp4, .mkv, .webm, .mov) and image (.jpg, .jpeg, .png, .webp) URLs download directly with real progress, pause/resume, and MediaStore Gallery sync. Platforms requiring login, DRM, or private access (such as YouTube, private Instagram/Facebook posts, or restricted TikTok links) are never scraped or bypassed — WAQAS clearly explains the restriction and offers the official app button.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                Text(
+                    text = "Tip: If a site asks for login or hides the direct video URL, tap \"Open in Smart Browser\", play the video or view the photo, and tap the floating \"Found\" pill to save it. Videos save to Movies/WAQAS DOWNLOADS and photos save to Pictures/WAQAS DOWNLOADS.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(14.dp)
+                )
             }
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
 
 @Composable
-private fun PlatformCard(
-    title: String,
+private fun PlatformTile(
+    platform: SocialPlatform,
     subtitle: String,
     icon: ImageVector,
-    accent: Color,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
 ) {
+    val accent = Color(platform.accentHex)
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = SlateContainer,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
         modifier = modifier
-            .border(
-                width = if (selected) 1.5.dp else 1.dp,
-                color = if (selected) accent else SlateOutline.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(18.dp)
-            )
             .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
+            .testTag("platform_tile_${platform.name.lowercase()}")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(accent.copy(alpha = 0.18f)),
+                    .background(accent.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(icon, contentDescription = title, tint = accent, modifier = Modifier.size(22.dp))
+                Icon(
+                    imageVector = icon,
+                    contentDescription = platform.displayName,
+                    tint = accent,
+                    modifier = Modifier.size(22.dp)
+                )
             }
-            Column {
-                Text(title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), maxLines = 1)
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    subtitle,
+                    text = platform.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -798,137 +697,328 @@ private fun PlatformCard(
 }
 
 @Composable
-private fun PlatformBadgePill(platform: DownloadPlatform) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = CyanContainer,
-        modifier = Modifier.border(1.dp, ElectricCyan.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
-    ) {
-        Text(
-            text = platform.displayName,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-            color = ElectricCyan,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-        )
-    }
-}
-
-@Composable
-private fun InspectionPreviewCard(
-    result: LinkInspectionResult,
-    onDownload: () -> Unit,
-    onOpenOfficial: (String, String?) -> Unit
+private fun ResolvedMediaCard(
+    result: ResolveResult.Success,
+    onDownloadOne: (DownloadableMedia) -> Unit,
+    onDownloadAll: (List<DownloadableMedia>) -> Unit,
+    onOpenInBrowser: () -> Unit
 ) {
-    val accent = if (result.canDownloadDirectly) ElectricCyan else CinemaAmber
+    val accent = Color(result.platform.accentHex)
     Surface(
         shape = RoundedCornerShape(20.dp),
-        color = SlateContainer,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
-            .testTag("dl_preview_card")
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (!result.thumbnailUrl.isNullOrBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (result.thumbnailUrl.isNotBlank()) {
                     AsyncImage(
                         model = result.thumbnailUrl,
-                        contentDescription = result.title,
+                        contentDescription = result.pageTitle,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(width = 96.dp, height = 68.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(ObsidianCanvas)
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
                     )
                 } else {
                     Box(
                         modifier = Modifier
                             .size(64.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(accent.copy(alpha = 0.14f)),
+                            .background(accent.copy(alpha = 0.16f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (result.canDownloadDirectly) Icons.Rounded.CheckCircle else Icons.Rounded.Info,
+                            imageVector = Icons.Rounded.Movie,
                             contentDescription = null,
                             tint = accent,
-                            modifier = Modifier.size(30.dp)
+                            modifier = Modifier.size(28.dp)
                         )
                     }
                 }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = accent.copy(alpha = 0.18f)
+                    ) {
+                        Text(
+                            text = result.platform.displayName,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
                     Text(
-                        text = result.statusTitle,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = accent
-                    )
-                    Text(
-                        text = result.title,
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        text = result.pageTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (result.author.isNotBlank()) {
-                        Text(result.author, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        Text(
+                            text = result.author,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
 
-            // Metadata chips when available
-            val metaParts = buildList {
-                if (result.formatLabel.isNotBlank()) add(result.formatLabel)
-                if (result.resolutionLabel.isNotBlank()) add(result.resolutionLabel)
-                if (result.contentLengthBytes > 0L) add(formatByteSize(result.contentLengthBytes))
-                if (result.supportsRangeResume) add("Pause/Resume")
-            }
-            if (metaParts.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+            if (result.items.size > 1) {
+                val photoItems = result.items.filter { it.kind == MediaKind.PHOTO }
+                Button(
+                    onClick = { onDownloadAll(if (photoItems.size > 1) photoItems else result.items) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("downloader_download_all_button")
                 ) {
-                    metaParts.forEach { label ->
-                        Surface(shape = RoundedCornerShape(8.dp), color = ObsidianCanvas) {
+                    Icon(Icons.Rounded.DownloadForOffline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (photoItems.size > 1) "Download All ${photoItems.size} Photos" else "Download All (${result.items.size})",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            result.items.forEach { item ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val icon = when (item.kind) {
+                            MediaKind.PHOTO -> Icons.Rounded.Image
+                            MediaKind.AUDIO -> Icons.Rounded.AudioFile
+                            MediaKind.VIDEO -> Icons.Rounded.Movie
+                        }
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ElectricCyan,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                text = item.qualityLabel,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            Text(
+                                text = buildString {
+                                    append(item.formatLabel)
+                                    if (item.sizeBytesEstimate > 0L) append(" • ${formatByteSize(item.sizeBytesEstimate)}")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { onDownloadOne(item) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Save")
                         }
                     }
                 }
             }
 
-            Text(
-                text = result.message,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            if (result.canDownloadDirectly) {
-                Button(
-                    onClick = onDownload,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = ObsidianCanvas),
-                    modifier = Modifier.fillMaxWidth().height(48.dp)
-                ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Start Real Download", fontWeight = FontWeight.Bold)
-                }
-            } else if (result.officialAppLabel != null && result.resolvedUrl.isNotBlank()) {
+            if (result.platform != SocialPlatform.DIRECT) {
                 OutlinedButton(
-                    onClick = { onOpenOfficial(result.resolvedUrl, result.officialAppPackage) },
+                    onClick = onOpenInBrowser,
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("dl_open_official_btn")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(result.officialAppLabel)
+                    Text("Open in Smart Browser")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NeedsBrowserCard(
+    result: ResolveResult.NeedsBrowser,
+    onOpenInBrowser: () -> Unit
+) {
+    val accent = Color(result.platform.accentHex)
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (result.thumbnailUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = result.thumbnailUrl,
+                        contentDescription = result.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, tint = accent)
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = result.title.ifBlank { "${result.platform.displayName} Smart Capture" },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = result.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Button(
+                onClick = onOpenInBrowser,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("downloader_open_browser_button")
+            ) {
+                Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Open in Smart Browser", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ErrorResultCard(
+    result: ResolveResult.Error,
+    onOpenInBrowser: (() -> Unit)?
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                Text(
+                    text = result.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            if (onOpenInBrowser != null) {
+                OutlinedButton(
+                    onClick = onOpenInBrowser,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Open in Smart Browser")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentTaskRow(
+    task: DownloadTask,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = when {
+                    task.status == DownloadTaskStatus.COMPLETED -> Icons.Rounded.CheckCircle
+                    task.kind == MediaKind.PHOTO -> Icons.Rounded.Image
+                    else -> Icons.Rounded.PlayArrow
+                },
+                contentDescription = null,
+                tint = if (task.status == DownloadTaskStatus.COMPLETED) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = task.fileName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${task.platform.displayName} • ${task.status.name.lowercase().replaceFirstChar { it.uppercase() }}" +
+                        if (task.totalBytes > 0L) " • ${formatByteSize(task.totalBytes)}" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

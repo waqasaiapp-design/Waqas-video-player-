@@ -67,6 +67,12 @@ data class MediaInspectionReport(
     val audioCodecSummary: String = "",
     val hasPlayitSignature: Boolean = false,
     val hasMultipleVideoTracks: Boolean = false,
+    val recommendedVideoTrackIndex: Int = -1,
+    val embeddedContainer: EmbeddedContainerMatch? = null,
+    val hasProprietaryBox: Boolean = false,
+    val proprietaryBoxTags: List<String> = emptyList(),
+    val hasTrailingData: Boolean = false,
+    val looksLikePlayitDecoyOnly: Boolean = false,
     val uriScheme: String = "",
     val fileSizeBytes: Long = 0L,
     val accessError: String? = null,
@@ -213,8 +219,13 @@ object MediaFileInspector {
         if (length <= 0) return false
         val text = String(bytes, 0, length.coerceAtMost(bytes.size), Charsets.ISO_8859_1)
             .lowercase(Locale.US)
-        return text.contains("playit.app") || text.contains("playit player") ||
-            text.contains("by playit") || text.contains("playit_encrypted")
+        return text.contains("playit.app") ||
+            text.contains("playit player") ||
+            text.contains("by playit") ||
+            text.contains("playit_encrypted") ||
+            text.contains("playit.video") ||
+            text.contains("smartmux") ||
+            text.contains("smart muxer")
     }
 
     fun formatProfileLabel(mimeType: String, profile: Int): String {
@@ -383,8 +394,9 @@ object MediaFileInspector {
 
             val container = detectContainerFromBytes(header, bytesRead)
             var playitMarker = containsPlayitMarker(header, bytesRead)
+            var containerScan = HiddenContainerScanResult()
 
-            // Also inspect tail 16 KB for MP4/MOV/MKV metadata (PLAYit wrappers often place udta/meta at EOF)
+            // Also inspect head/tail bytes and top-level MP4 boxes via FileChannel (O(boxes), zero full-file RAM read)
             if (container in setOf("MP4", "MOV", "M4V", "3GP", "MKV", "WebM")) {
                 runCatching {
                     val pfd = if (scheme == "file" && uri.path != null) {
@@ -397,8 +409,20 @@ object MediaFileInspector {
                             val channel = fis.channel
                             val sz = channel.size()
                             if (sz > 0L) fileSizeBytes = sz
+                            if (container in setOf("MP4", "MOV", "M4V", "3GP") && sz >= 16L) {
+                                containerScan = PlayitSmartMuxerHelper.scanFileChannelForHiddenContainer(channel, sz)
+                            }
                             if (!playitMarker && sz > header.size) {
-                                val tailSize = sz.coerceAtMost(16_384L).toInt()
+                                val headExtra = sz.coerceAtMost(32_768L).toInt()
+                                channel.position(0L)
+                                val headBuf = ByteBuffer.allocate(headExtra)
+                                val headRead = channel.read(headBuf)
+                                if (headRead > 0) {
+                                    playitMarker = containsPlayitMarker(headBuf.array(), headRead)
+                                }
+                            }
+                            if (!playitMarker && sz > header.size) {
+                                val tailSize = sz.coerceAtMost(65_536L).toInt()
                                 val tailStart = (sz - tailSize).coerceAtLeast(0L)
                                 channel.position(tailStart)
                                 val buf = ByteBuffer.allocate(tailSize)
@@ -509,13 +533,31 @@ object MediaFileInspector {
             }
 
             val hasMultiVideo = videoTracks.size > 1
-            val hasUnsupportedVideoCodec = videoTracks.any { !it.decoderSupported }
+            val trackCandidates = videoTracks.map { t ->
+                VideoTrackCandidate(
+                    id = "idx_${t.index}",
+                    index = t.index,
+                    width = t.width,
+                    height = t.height,
+                    bitrate = t.bitrate,
+                    frameRate = t.frameRate,
+                    durationMs = t.durationMs,
+                    supported = t.decoderSupported,
+                    codecMime = t.mimeType
+                )
+            }
+            val trackSelection = PlayitSmartMuxerHelper.pickBestVideoTrack(trackCandidates)
+            val bestVideoUnsupported = trackSelection.bestOverall != null && !trackSelection.bestOverall.supported
+            val hasUnsupportedVideoCodec = videoTracks.any { !it.decoderSupported } || bestVideoUnsupported
             val hasUnsupportedAudioCodec = audioTracks.any { !it.decoderSupported }
             val hasHigh10Bit = videoTracks.any {
                 it.profileLabel.contains("10-bit", ignoreCase = true) ||
                     it.profileLabel.contains("4:2:2", ignoreCase = true) ||
                     it.profileLabel.contains("4:4:4", ignoreCase = true)
             }
+            val looksLikePlayitDecoyOnly = !hasMultiVideo &&
+                containerScan.embeddedContainer == null &&
+                (playitMarker || containerScan.hasProprietaryBox)
 
             val preferLibVlc = container in libVlcPreferredContainers ||
                 extractorFailed ||
@@ -523,6 +565,7 @@ object MediaFileInspector {
                 hasUnsupportedAudioCodec ||
                 hasHigh10Bit ||
                 playitMarker ||
+                containerScan.hasProprietaryBox ||
                 hasMultiVideo
 
             val summary = buildString {
@@ -531,6 +574,9 @@ object MediaFileInspector {
                 append(" · URI: ${scheme.ifBlank { "raw" }}")
                 if (videoTracks.isNotEmpty()) {
                     append("\nVideo (${videoTracks.size}): ${videoTracks.joinToString(" | ") { it.label }}")
+                    if (hasMultiVideo && trackSelection.bestOverall != null) {
+                        append("\nBest video track: #${trackSelection.bestOverall.index} (${trackSelection.bestOverall.width}×${trackSelection.bestOverall.height})")
+                    }
                 } else if (extractorFailed) {
                     append("\nMediaExtractor error: ${extractorError ?: "failed"}")
                 }
@@ -538,7 +584,15 @@ object MediaFileInspector {
                     append("\nAudio (${audioTracks.size}): ${audioTracks.joinToString(" | ") { it.label }}")
                 }
                 if (playitMarker) {
-                    append("\nMarker: PLAYit metadata/wrapper detected inside file bytes")
+                    append("\nMarker: PLAYit/Smart-Muxer metadata detected inside file bytes")
+                }
+                if (containerScan.hasProprietaryBox) {
+                    append("\nCustom MP4 boxes: ${containerScan.proprietaryBoxTags.joinToString(", ")}")
+                }
+                if (containerScan.embeddedContainer != null) {
+                    append("\nRecovered stream: ${containerScan.embeddedContainer.reason}")
+                } else if (containerScan.hasTrailingData) {
+                    append("\nNote: Trailing non-standard data detected after MP4 boxes")
                 }
             }
 
@@ -549,8 +603,14 @@ object MediaFileInspector {
                 audioTracks = audioTracks,
                 audioCodecSummary = audioTracks.map { it.mimeType.substringAfter('/').uppercase(Locale.US) }
                     .distinct().joinToString(", "),
-                hasPlayitSignature = playitMarker,
+                hasPlayitSignature = playitMarker || containerScan.hasProprietaryBox,
                 hasMultipleVideoTracks = hasMultiVideo,
+                recommendedVideoTrackIndex = trackSelection.bestOverall?.index ?: -1,
+                embeddedContainer = containerScan.embeddedContainer,
+                hasProprietaryBox = containerScan.hasProprietaryBox,
+                proprietaryBoxTags = containerScan.proprietaryBoxTags,
+                hasTrailingData = containerScan.hasTrailingData,
+                looksLikePlayitDecoyOnly = looksLikePlayitDecoyOnly,
                 uriScheme = scheme,
                 fileSizeBytes = fileSizeBytes,
                 accessError = accessError,

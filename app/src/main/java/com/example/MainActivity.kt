@@ -136,8 +136,9 @@ import com.example.security.VaultMediaType
 import com.example.ui.screens.lockcenter.AppSelfLockGate
 import com.example.ui.screens.lockcenter.LockCenterScreen
 import com.example.ui.screens.lockcenter.OwnerLockScreen
-import com.example.downloader.DownloadCenterService
+import com.example.downloader.DownloadForegroundService
 import com.example.downloader.DownloaderViewModel
+import com.example.downloader.MediaKind
 import com.example.ui.screens.downloader.DownloaderScreen
 import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.screens.share.ShareRootScreen
@@ -220,16 +221,12 @@ class MainActivity : FragmentActivity() {
 
         downloaderViewModel = ViewModelProvider(
             this,
-            DownloaderViewModel.Factory(
-                application = app,
-                engine = app.container.mediaDownloadEngine,
-                preferences = app.container.downloaderPreferences
-            )
+            DownloaderViewModel.Factory(engine = app.container.mediaDownloadEngine)
         )[DownloaderViewModel::class.java]
 
         lifecycleScope.launch {
-            app.container.mediaDownloadEngine.completedEvents.collect { record ->
-                if (record.isImage) {
+            app.container.mediaDownloadEngine.completedEvents.collect { event ->
+                if (event.kind == MediaKind.PHOTO) {
                     photoViewModel.refreshPhotos()
                 } else {
                     viewModel.refreshLibrary()
@@ -306,6 +303,16 @@ class MainActivity : FragmentActivity() {
         if (::lockCenterViewModel.isInitialized) {
             lockCenterViewModel.onAppResumed()
         }
+        if (::photoViewModel.isInitialized && photoViewModel.uiState.value.isGalleryOpen) {
+            val full = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
+            val partial = !full && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            photoViewModel.onPermissionChanged(full || partial, isPartial = partial)
+        }
     }
 
     override fun onStop() {
@@ -378,7 +385,7 @@ class MainActivity : FragmentActivity() {
             cameraViewModel.openCameraScreen()
             return
         }
-        if (intent.getBooleanExtra(DownloadCenterService.EXTRA_OPEN_DOWNLOADER, false)) {
+        if (intent.getBooleanExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOADER, false)) {
             viewModel.setDestination(MainDestination.DOWNLOADER)
             return
         }
@@ -400,7 +407,7 @@ class MainActivity : FragmentActivity() {
                 if (intent.type?.startsWith("text/", ignoreCase = true) == true) {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
                     if (sharedText.isNotEmpty()) {
-                        downloaderViewModel.updateUrlInput(sharedText, autoOpenHome = true)
+                        downloaderViewModel.handleIncomingSharedLink(sharedText)
                         viewModel.setDestination(MainDestination.DOWNLOADER)
                         return
                     }
@@ -719,21 +726,28 @@ private fun WaqasPlayerRoot(
         }
     }
 
-    val photoPermissionCheck = {
-        val fullImages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val photoFullPermissionCheck = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
         } else {
             ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
-        val partialVisual = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+    }
+
+    val photoPartialPermissionCheck = {
+        !photoFullPermissionCheck() &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             ContextCompat.checkSelfPermission(activity, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
-        fullImages || partialVisual
+    }
+
+    val photoPermissionCheck = {
+        photoFullPermissionCheck() || photoPartialPermissionCheck()
     }
 
     val photoPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        photoViewModel.onPermissionChanged(photoPermissionCheck())
+        photoViewModel.onPermissionChanged(photoPermissionCheck(), isPartial = photoPartialPermissionCheck())
     }
 
     // Scoped storage delete request launcher for photos (Android 11+)
@@ -818,7 +832,8 @@ private fun WaqasPlayerRoot(
     if (photoUiState.isGalleryOpen) {
         LaunchedEffect(Unit) {
             val granted = photoPermissionCheck()
-            photoViewModel.onPermissionChanged(granted)
+            val isPartial = photoPartialPermissionCheck()
+            photoViewModel.onPermissionChanged(granted, isPartial = isPartial)
             if (!granted) {
                 photoPermissionLauncher.launch(photoPermissions)
             }
@@ -831,7 +846,19 @@ private fun WaqasPlayerRoot(
             isScanning = isScanningPhotos,
             onCloseGallery = { photoViewModel.closeGallery() },
             onRequestPermission = { photoPermissionLauncher.launch(photoPermissions) },
-            onRefresh = { photoViewModel.refreshPhotos() },
+            onOpenSettings = {
+                runCatching {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", activity.packageName, null)
+                    ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    activity.startActivity(intent)
+                }
+            },
+            onRefresh = {
+                photoViewModel.onPermissionChanged(photoPermissionCheck(), isPartial = photoPartialPermissionCheck())
+                photoViewModel.refreshPhotos()
+            },
             onSelectTab = { photoViewModel.selectTab(it) },
             onOpenAlbum = { photoViewModel.openAlbum(it) },
             onPhotoClick = { list, index -> photoViewModel.openViewer(list, index) },
@@ -1034,7 +1061,7 @@ private fun WaqasPlayerRoot(
 
     val openPhotoGalleryAction = {
         val granted = photoPermissionCheck()
-        photoViewModel.onPermissionChanged(granted)
+        photoViewModel.onPermissionChanged(granted, isPartial = photoPartialPermissionCheck())
         photoViewModel.openGallery()
     }
 
@@ -1238,10 +1265,11 @@ private fun WaqasPlayerRoot(
                         MainDestination.DOWNLOADER -> {
                             DownloaderScreen(
                                 viewModel = downloaderViewModel,
-                                onPlayDownloadedVideo = { uri, mime ->
+                                onPlayVideo = { uri, mime ->
                                     viewModel.playExternalUri(uri, mime)
                                 },
-                                onShareDownloadedFile = { uri, mime, title ->
+                                onOpenPhotosGallery = openPhotoGalleryAction,
+                                onShareMedia = { uri, mime, title ->
                                     runCatching {
                                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                             type = mime.ifBlank { "*/*" }
@@ -1253,7 +1281,8 @@ private fun WaqasPlayerRoot(
                                         viewModel.showToast("Unable to share file.")
                                     }
                                 },
-                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
+                                onBack = { viewModel.setDestination(MainDestination.VIDEOS) },
+                                onShowMessage = { msg -> viewModel.showToast(msg) }
                             )
                         }
                         MainDestination.SHARE -> {

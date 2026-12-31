@@ -1045,7 +1045,11 @@ fun VideoPlayerScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "This file may contain a PLAYit promo slide or secondary video track. If a promo image plays, try switching track or LibVLC.",
+                                        text = if (playerState.videoTracks.size > 1) {
+                                            "PLAYit/Smart-Muxer wrapper with ${playerState.videoTracks.size} video tracks. WAQAS auto-selects the real track — tap Switch Track if a promo screen still shows."
+                                        } else {
+                                            "PLAYit Smart-Muxer lock detected. If only the 'Install PLAYit' banner plays, this file is locked with PLAYit's proprietary key — disable Smart Muxer in VidMate/downloader settings or re-export/trim once in PLAYit."
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color.White,
                                         modifier = Modifier.weight(1f)
@@ -1090,6 +1094,20 @@ fun VideoPlayerScreen(
                                         ) {
                                             Text(
                                                 "Try LibVLC",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { controller.switchEngine(PlaybackEngine.LIBVLC, forceSoftware = true) },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.testTag("player_warning_try_sw_btn")
+                                        ) {
+                                            Text(
+                                                "Try SW Decoder",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.primary,
                                                 maxLines = 1,
