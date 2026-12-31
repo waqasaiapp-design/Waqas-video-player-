@@ -72,7 +72,9 @@ data class DownloadableMedia(
     val sizeBytesEstimate: Long = -1L,
     val headers: Map<String, String> = emptyMap(),
     val platform: SocialPlatform = SocialPlatform.DIRECT,
-    val pageUrl: String = ""
+    val pageUrl: String = "",
+    val audioCompanionUrl: String? = null,
+    val audioCompanionMime: String? = null
 )
 
 sealed interface ResolveResult {

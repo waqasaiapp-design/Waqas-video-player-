@@ -3,6 +3,10 @@ package com.example.downloader
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -28,6 +32,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -39,6 +44,7 @@ class MediaDownloadEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val requestHeadersById = ConcurrentHashMap<String, Map<String, String>>()
+    private val companionAudioById = ConcurrentHashMap<String, Pair<String, String>>()
     private val resolver = MediaUrlResolver(allowPrivateHostsForTesting = allowPrivateHostsForTesting)
 
     private val _completedEvents = MutableSharedFlow<DownloadCompletedEvent>(extraBufferCapacity = 16)
@@ -79,6 +85,9 @@ class MediaDownloadEngine(
             updatedAtMs = now
         )
         requestHeadersById[id] = item.headers
+        if (!item.audioCompanionUrl.isNullOrBlank()) {
+            companionAudioById[id] = item.audioCompanionUrl to (item.audioCompanionMime ?: "audio/mp4")
+        }
         dao.upsertDownload(entity)
         startJob(id)
         return id
@@ -140,6 +149,7 @@ class MediaDownloadEngine(
             activeJobs.remove(id)?.cancel()
             tempFileFor(id).delete()
             requestHeadersById.remove(id)
+            companionAudioById.remove(id)
             dao.deleteDownload(id)
             maybeStopForegroundService()
         }
@@ -277,13 +287,30 @@ class MediaDownloadEngine(
                 throw IllegalStateException("Downloaded file is empty.")
             }
 
-            val (savedUri, savedPath) = persistToMediaStore(tempFile, entity.fileName, resolvedMime, kind)
+            var fileToPersist = tempFile
+            var audioTmp: File? = null
+            var muxedTmp: File? = null
+            val companionAudio = companionAudioById[id]
+            if (companionAudio != null && kind == MediaKind.VIDEO && resolvedMime.startsWith("video/mp4")) {
+                audioTmp = File(context.cacheDir, "waqas_downloads_tmp/${id}_audio.part")
+                muxedTmp = File(context.cacheDir, "waqas_downloads_tmp/${id}_muxed.mp4")
+                val audioDownloaded = downloadSidecarAudio(companionAudio.first, headers, audioTmp)
+                if (audioDownloaded && muxVideoAndAudio(tempFile, audioTmp, muxedTmp) && muxedTmp.length() > 0L) {
+                    fileToPersist = muxedTmp
+                }
+            }
+
+            val (savedUri, savedPath) = persistToMediaStore(fileToPersist, entity.fileName, resolvedMime, kind)
+            val finalSize = fileToPersist.length().coerceAtLeast(downloaded)
             tempFile.delete()
+            audioTmp?.delete()
+            muxedTmp?.delete()
             requestHeadersById.remove(id)
+            companionAudioById.remove(id)
 
             val done = entity.copy(
-                downloadedBytes = downloaded,
-                totalBytes = downloaded,
+                downloadedBytes = finalSize,
+                totalBytes = finalSize,
                 mimeType = resolvedMime,
                 status = DownloadTaskStatus.COMPLETED.name,
                 speedBytesPerSec = 0L,
@@ -313,20 +340,26 @@ class MediaDownloadEngine(
         rangeOffset: Long
     ): HttpURLConnection {
         var current = startUrl
+        val startHost = runCatching { URL(startUrl).host.lowercase() }.getOrDefault("")
         repeat(6) {
             if (!resolver.isSafePublicTarget(current)) {
                 throw IllegalArgumentException("Blocked unsafe redirect target.")
             }
+            val currentHost = runCatching { URL(current).host.lowercase() }.getOrDefault("")
+            val sameDomain = currentHost == startHost ||
+                currentHost.endsWith(".$startHost") ||
+                startHost.endsWith(".$currentHost")
             val conn = URL(current).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
             conn.requestMethod = "GET"
             conn.connectTimeout = 15_000
             conn.readTimeout = 25_000
             conn.setRequestProperty("User-Agent", headers["User-Agent"] ?: MediaUrlResolver.DESKTOP_UA)
+            conn.setRequestProperty("Accept", "*/*")
             headers.forEach { (k, v) ->
-                if (!k.equals("User-Agent", ignoreCase = true) && !k.equals("Range", ignoreCase = true)) {
-                    conn.setRequestProperty(k, v)
-                }
+                if (k.equals("User-Agent", ignoreCase = true) || k.equals("Range", ignoreCase = true)) return@forEach
+                if (k.equals("Cookie", ignoreCase = true) && !sameDomain) return@forEach
+                conn.setRequestProperty(k, v)
             }
             if (rangeOffset > 0L) {
                 conn.setRequestProperty("Range", "bytes=$rangeOffset-")
@@ -342,6 +375,99 @@ class MediaDownloadEngine(
             }
         }
         throw IllegalStateException("Too many redirects.")
+    }
+
+    private fun downloadSidecarAudio(
+        audioUrl: String,
+        headers: Map<String, String>,
+        destFile: File
+    ): Boolean = runCatching {
+        if (!resolver.isSafePublicTarget(audioUrl)) return false
+        val conn = openConnectionFollowingRedirects(audioUrl, headers, 0L)
+        try {
+            if (conn.responseCode !in 200..299) return false
+            val ct = conn.contentType?.lowercase().orEmpty()
+            if (ct.startsWith("text/html")) return false
+            conn.inputStream.use { input ->
+                FileOutputStream(destFile, false).use { out ->
+                    input.copyTo(out, 32 * 1024)
+                    out.fd.sync()
+                }
+            }
+            destFile.length() > 0L
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrDefault(false)
+
+    private fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File): Boolean {
+        var videoExtractor: MediaExtractor? = null
+        var audioExtractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        return try {
+            videoExtractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
+            audioExtractor = MediaExtractor().apply { setDataSource(audioFile.absolutePath) }
+
+            val videoTrackIdx = (0 until videoExtractor.trackCount).firstOrNull { idx ->
+                videoExtractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            } ?: return false
+            val audioTrackIdx = (0 until audioExtractor.trackCount).firstOrNull { idx ->
+                audioExtractor.getTrackFormat(idx).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: return false
+
+            videoExtractor.selectTrack(videoTrackIdx)
+            audioExtractor.selectTrack(audioTrackIdx)
+
+            val videoFormat = videoExtractor.getTrackFormat(videoTrackIdx)
+            val audioFormat = audioExtractor.getTrackFormat(audioTrackIdx)
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val outVideoTrack = muxer.addTrack(videoFormat)
+            val outAudioTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+
+            while (true) {
+                buffer.clear()
+                val sampleSize = videoExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
+                info.flags = if ((videoExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else 0
+                muxer.writeSampleData(outVideoTrack, buffer, info)
+                videoExtractor.advance()
+            }
+
+            while (true) {
+                buffer.clear()
+                val sampleSize = audioExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                info.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else 0
+                muxer.writeSampleData(outAudioTrack, buffer, info)
+                audioExtractor.advance()
+            }
+
+            muxer.stop()
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Muxing video+audio failed: ${t.javaClass.simpleName}: ${t.message}")
+            runCatching { outputFile.delete() }
+            false
+        } finally {
+            runCatching { videoExtractor?.release() }
+            runCatching { audioExtractor?.release() }
+            runCatching { muxer?.release() }
+        }
     }
 
     private fun persistToMediaStore(

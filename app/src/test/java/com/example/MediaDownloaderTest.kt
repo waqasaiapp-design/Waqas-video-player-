@@ -65,6 +65,7 @@ class MediaDownloaderTest {
         assertEquals("C9ghi789", MediaUrlResolver.extractInstagramShortcode("https://instagram.com/p/C9ghi789/"))
         assertEquals("C9jkl000", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/tv/C9jkl000/"))
         assertEquals("ShareR99", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/share/reel/ShareR99/?igsh=abc"))
+        assertEquals("ShareShort77", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/share/r/ShareShort77/?igsh=xyz"))
         assertEquals("ShareP88", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/share/p/ShareP88/"))
         assertNull(MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/username/"))
     }
@@ -104,6 +105,10 @@ class MediaDownloaderTest {
         assertEquals(
             "https://cdn.fbcdn.net/v/video.mp4?a=1&b=2",
             MediaUrlResolver.decodeEscapes("""https:\/\/cdn.fbcdn.net\/v\/video.mp4?a=1\u0026b=2""")
+        )
+        assertEquals(
+            "https://scontent.cdninstagram.com/v/reel.mp4?x=1&y=2",
+            MediaUrlResolver.decodeEscapes("""https:\\\/\\\/scontent.cdninstagram.com\\\/v\\\/reel.mp4?x=1\\u0026y=2""")
         )
         assertEquals("1.5 MB", formatByteSize((1.5 * 1024 * 1024).toLong()))
         assertEquals("2.0 MB/s", formatSpeed(2L * 1024L * 1024L))
@@ -236,5 +241,60 @@ class MediaDownloaderTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test
+    fun youTubeParser_extractsAdaptiveVideoWithAudioCompanionWhenProgressiveFormatsMissing() {
+        val sampleJson = """
+            {
+              "videoDetails": {
+                "title": "Demo Short",
+                "author": "Creator"
+              },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=137",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "qualityLabel": "1080p",
+                    "contentLength": "5242880"
+                  },
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=136",
+                    "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                    "height": 720,
+                    "qualityLabel": "720p",
+                    "contentLength": "2621440"
+                  },
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=140",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 128000,
+                    "contentLength": "524288"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = YouTubeInnerTubeResolver.parsePlayerJson(
+            jsonText = sampleJson,
+            fallbackTitle = "YouTube Video",
+            fallbackAuthor = "",
+            fallbackThumb = "",
+            pageUrl = "https://youtube.com/shorts/dQw4w9WgXcQ",
+            requestUa = "com.google.android.youtube/20.10.38",
+            includeRefererHeader = false,
+            isSafePublicTarget = { it.startsWith("https://") }
+        )
+
+        val videos = parsed.items.filter { it.kind == MediaKind.VIDEO }
+        assertEquals(2, videos.size)
+        assertEquals("1080p Video + Audio", videos.first().qualityLabel)
+        assertEquals("https://rr1.googlevideo.com/videoplayback?itag=140", videos.first().audioCompanionUrl)
+        assertEquals("audio/mp4", videos.first().audioCompanionMime)
+        assertFalse(videos.first().headers.containsKey("Referer"))
+        assertTrue(parsed.items.any { it.kind == MediaKind.AUDIO })
     }
 }

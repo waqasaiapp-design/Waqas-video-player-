@@ -3,6 +3,7 @@ package com.example.downloader
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 data class DownloaderUiState(
     val activeTab: DownloaderTab = DownloaderTab.HOME,
@@ -37,6 +39,9 @@ class DownloaderViewModel(
     val tasks: StateFlow<List<DownloadTask>> = engine.tasksFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private var resolveJob: Job? = null
+    private val requestCounter = AtomicLong(0L)
+
     fun selectTab(tab: DownloaderTab) {
         _uiState.update { it.copy(activeTab = tab) }
     }
@@ -59,13 +64,16 @@ class DownloaderViewModel(
     }
 
     fun resolveUrl(explicitUrl: String? = null) {
-        val target = (explicitUrl ?: _uiState.value.urlInput).trim()
+        val raw = (explicitUrl ?: _uiState.value.urlInput).trim()
+        val target = MediaUrlResolver.extractSafeHttpUrl(raw) ?: raw
         if (target.isEmpty()) {
             _uiState.update {
                 it.copy(snackbarMessage = "Paste a video or photo link first.")
             }
             return
         }
+        resolveJob?.cancel()
+        val reqId = requestCounter.incrementAndGet()
         _uiState.update {
             it.copy(
                 urlInput = target,
@@ -73,8 +81,9 @@ class DownloaderViewModel(
                 resolveResult = null
             )
         }
-        viewModelScope.launch {
+        resolveJob = viewModelScope.launch {
             val result = resolver.resolve(target)
+            if (requestCounter.get() != reqId) return@launch
             _uiState.update {
                 it.copy(
                     isResolving = false,
@@ -87,16 +96,17 @@ class DownloaderViewModel(
                 val toEnqueue = when {
                     bestVideo != null -> listOf(bestVideo)
                     photos.isNotEmpty() -> photos
-                    else -> listOf(result.items.first())
+                    else -> emptyList()
                 }
-                toEnqueue.forEach { engine.enqueue(it) }
-                val msg = when {
-                    bestVideo != null -> "Downloading video to Gallery..."
-                    photos.size > 1 -> "Downloading ${photos.size} photos to Gallery..."
-                    photos.size == 1 -> "Downloading photo to Gallery..."
-                    else -> "Downloading media..."
+                if (toEnqueue.isNotEmpty()) {
+                    toEnqueue.forEach { engine.enqueue(it) }
+                    val msg = when {
+                        bestVideo != null -> "Downloading ${bestVideo.platform.displayName} video to Gallery..."
+                        photos.size > 1 -> "Downloading ${photos.size} photos to Gallery..."
+                        else -> "Downloading photo to Gallery..."
+                    }
+                    _uiState.update { it.copy(snackbarMessage = msg) }
                 }
-                _uiState.update { it.copy(snackbarMessage = msg) }
             }
         }
     }
@@ -106,7 +116,9 @@ class DownloaderViewModel(
     }
 
     fun clearResult() {
-        _uiState.update { it.copy(urlInput = "", resolveResult = null) }
+        resolveJob?.cancel()
+        requestCounter.incrementAndGet()
+        _uiState.update { it.copy(urlInput = "", isResolving = false, resolveResult = null) }
     }
 
     fun openPlatformInBrowser(platform: SocialPlatform) {

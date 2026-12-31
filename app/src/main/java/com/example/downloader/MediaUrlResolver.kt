@@ -137,8 +137,13 @@ class MediaUrlResolver(
             resolveTikTokViaTikWmPost(candidate)?.let { return it }
         }
 
-        // 2. Fallback: TikTok embed v2 endpoint when video ID is known
+        // 2. Fallback: Direct TikTok mobile feed API when video ID is known
         val videoId = extractTikTokVideoId(resolvedUrl) ?: extractTikTokVideoId(originalUrl)
+        if (videoId != null) {
+            resolveTikTokViaAwemeFeed(videoId, resolvedUrl)?.let { return it }
+        }
+
+        // 3. Fallback: TikTok embed v2 & web page (__UNIVERSAL_DATA_FOR_REHYDRATION__ / SIGI_STATE)
         val htmlTargets = buildList {
             if (videoId != null) add("https://www.tiktok.com/embed/v2/$videoId")
             add(resolvedUrl)
@@ -160,6 +165,11 @@ class MediaUrlResolver(
             extractMetaContent(html, "og:video:secure_url")?.let { videoCandidates.add(decodeEscapes(it)) }
             extractMetaContent(html, "og:video")?.let { videoCandidates.add(decodeEscapes(it)) }
             extractAllJsonUrls(html, listOf("playAddr", "downloadAddr", "play_addr")).forEach { videoCandidates.add(it) }
+            // Check TikTok Universal Data JSON script for playAddr / urlList
+            extractBalancedJson(html, "__UNIVERSAL_DATA_FOR_REHYDRATION__")
+                ?.let { rehydration ->
+                    extractAllJsonUrls(rehydration, listOf("playAddr", "downloadAddr")).forEach { videoCandidates.add(it) }
+                }
             extractRegexMatches(html, """<video[^>]+src=["']([^"']+)["']""")
                 .map(::decodeEscapes)
                 .forEach { videoCandidates.add(it) }
@@ -204,6 +214,81 @@ class MediaUrlResolver(
             platform = SocialPlatform.TIKTOK,
             reason = "TikTok blocked automatic extraction for this link. Open it in Smart Browser to play and capture the video directly."
         )
+    }
+
+    private fun resolveTikTokViaAwemeFeed(videoId: String, pageUrl: String): ResolveResult.Success? {
+        return runCatching {
+            val apiUrl = "https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId"
+            val jsonText = fetchTextWithMeta(
+                url = apiUrl,
+                userAgent = "com.zhiliaoapp.musically/2023501030 (Linux; U; Android 13; en_US; Pixel 7; Build/TD1A.220804.031)",
+                acceptLanguage = "en-US,en;q=0.9",
+                timeoutMs = 10_000,
+                extraHeaders = mapOf("Accept" to "application/json")
+            )?.body ?: return null
+            val root = JSONObject(jsonText)
+            val list = root.optJSONArray("aweme_list") ?: return null
+            if (list.length() == 0) return null
+            val aweme = (0 until list.length())
+                .mapNotNull { list.optJSONObject(it) }
+                .firstOrNull { it.optString("aweme_id") == videoId }
+                ?: list.optJSONObject(0)
+                ?: return null
+            val title = aweme.optString("desc").ifBlank { "TikTok Video" }.take(100)
+            val author = aweme.optJSONObject("author")?.optString("nickname").orEmpty()
+            val videoObj = aweme.optJSONObject("video") ?: return null
+            val cover = videoObj.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0).orEmpty()
+            val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.tiktok.com/")
+
+            val items = mutableListOf<DownloadableMedia>()
+            val playUrls = videoObj.optJSONObject("play_addr")?.optJSONArray("url_list")
+            if (playUrls != null && playUrls.length() > 0) {
+                val u = playUrls.optString(0).trim()
+                if (isSafePublicTarget(u)) {
+                    items.add(
+                        DownloadableMedia(
+                            id = shortHash(u),
+                            title = title,
+                            mediaUrl = u,
+                            thumbnailUrl = cover,
+                            mimeType = "video/mp4",
+                            qualityLabel = "HD No Watermark",
+                            formatLabel = "MP4",
+                            kind = MediaKind.VIDEO,
+                            headers = headers,
+                            platform = SocialPlatform.TIKTOK,
+                            pageUrl = pageUrl
+                        )
+                    )
+                }
+            }
+            val musicUrl = aweme.optJSONObject("music")?.optJSONObject("play_url")?.optJSONArray("url_list")?.optString(0).orEmpty()
+            if (isSafePublicTarget(musicUrl)) {
+                items.add(
+                    DownloadableMedia(
+                        id = shortHash(musicUrl),
+                        title = "${title}_audio",
+                        mediaUrl = musicUrl,
+                        thumbnailUrl = cover,
+                        mimeType = "audio/mpeg",
+                        qualityLabel = "Original Audio",
+                        formatLabel = "MP3",
+                        kind = MediaKind.AUDIO,
+                        headers = headers,
+                        platform = SocialPlatform.TIKTOK,
+                        pageUrl = pageUrl
+                    )
+                )
+            }
+            if (items.isEmpty()) null else ResolveResult.Success(
+                pageTitle = title,
+                author = author,
+                thumbnailUrl = cover,
+                platform = SocialPlatform.TIKTOK,
+                pageUrl = pageUrl,
+                items = items
+            )
+        }.getOrNull()
     }
 
     private fun resolveTikTokViaTikWmGet(url: String): ResolveResult.Success? {
@@ -367,12 +452,15 @@ class MediaUrlResolver(
         val shortcode = extractInstagramShortcode(resolvedUrl) ?: extractInstagramShortcode(originalUrl)
         val urlsToTry = buildList {
             if (shortcode != null) {
-                add("https://www.instagram.com/p/$shortcode/embed/captioned/")
-                add("https://www.instagram.com/reel/$shortcode/embed/")
-                add("https://www.instagram.com/p/$shortcode/embed/")
+                add("https://www.instagram.com/reel/$shortcode/embed/" to false)
+                add("https://www.instagram.com/p/$shortcode/embed/captioned/" to false)
+                add("https://www.instagram.com/p/$shortcode/embed/" to false)
+                add("https://www.instagram.com/p/$shortcode/?__a=1&__d=dis" to true)
+                add("https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=" +
+                    URLEncoder.encode("""{"shortcode":"$shortcode"}""", "UTF-8") to true)
             }
-            add(resolvedUrl)
-            if (originalUrl != resolvedUrl) add(originalUrl)
+            add(resolvedUrl to false)
+            if (originalUrl != resolvedUrl) add(originalUrl to false)
         }
 
         val foundVideos = linkedSetOf<String>()
@@ -381,12 +469,19 @@ class MediaUrlResolver(
         var thumb = ""
         var capturedCookies = ""
 
-        for (target in urlsToTry) {
+        val igApiHeaders = mapOf(
+            "X-IG-App-ID" to "936619743392459",
+            "X-Requested-With" to "XMLHttpRequest",
+            "Accept" to "application/json,text/html,*/*"
+        )
+
+        for ((target, isApiEndpoint) in urlsToTry) {
             val res = fetchTextWithMeta(
                 url = target,
                 userAgent = DESKTOP_UA,
                 referer = "https://www.instagram.com/",
-                acceptLanguage = "en-US,en;q=0.9"
+                acceptLanguage = "en-US,en;q=0.9",
+                extraHeaders = if (isApiEndpoint) igApiHeaders else emptyMap()
             ) ?: continue
             val html = res.body
             if (res.cookies.isNotBlank()) capturedCookies = res.cookies
@@ -401,27 +496,32 @@ class MediaUrlResolver(
             extractMetaContent(html, "og:video:secure_url")?.let { foundVideos.add(decodeEscapes(it)) }
             extractMetaContent(html, "og:video")?.let { foundVideos.add(decodeEscapes(it)) }
 
-            // JSON video/photo payloads (covers Reels, posts, video_versions, image_versions2, carousels)
-            extractAllJsonUrls(html, listOf("video_url", "contentUrl")).forEach { foundVideos.add(it) }
-            extractVersionedMediaUrls(html, "video_versions").forEach { foundVideos.add(it) }
-            extractAllJsonUrls(html, listOf("display_url")).forEach { foundPhotos.add(it) }
-            extractVersionedMediaUrls(html, "image_versions2").forEach { foundPhotos.add(it) }
+            // JSON video/photo payloads (also handle double-escaped JSON inside embed <script> blocks)
+            val normalizedHtml = if (html.contains("""\"video_url\"""") || html.contains("""\"video_versions\"""")) {
+                html.replace("""\"""", "\"").replace("""\\\/""", "/").replace("""\\/""", "/")
+            } else html
+
+            extractAllJsonUrls(normalizedHtml, listOf("video_url", "contentUrl")).forEach { foundVideos.add(it) }
+            extractVersionedMediaUrls(normalizedHtml, "video_versions").forEach { foundVideos.add(it) }
+            extractAllJsonUrls(normalizedHtml, listOf("display_url")).forEach { foundPhotos.add(it) }
+            extractVersionedMediaUrls(normalizedHtml, "image_versions2").forEach { foundPhotos.add(it) }
 
             // Direct <video src>, CDN mp4 script URLs, and EmbeddedMediaImage <img> tags
-            extractRegexMatches(html, """<video[^>]+src=["']([^"']+)["']""")
+            extractRegexMatches(normalizedHtml, """<video[^>]+src=["']([^"']+)["']""")
                 .map(::decodeEscapes)
                 .forEach { foundVideos.add(it) }
-            extractRegexMatches(html, """(https?:\\?/\\?/[^"'\s<>]*(?:cdninstagram\.com|fbcdn\.net)[^"'\s<>]*\.mp4[^"'\s<>]*)""")
+            extractRegexMatches(normalizedHtml, """(https?:\\?/\\?/[^"'\s<>]*(?:cdninstagram\.com|fbcdn\.net)[^"'\s<>]*\.mp4[^"'\s<>]*)""")
                 .map(::decodeEscapes)
                 .forEach { foundVideos.add(it) }
-            extractRegexMatches(html, """class=["']EmbeddedMediaImage["'][^>]*src=["']([^"']+)["']""")
+            extractRegexMatches(normalizedHtml, """class=["']EmbeddedMediaImage["'][^>]*src=["']([^"']+)["']""")
                 .map(::decodeEscapes)
                 .forEach { foundPhotos.add(it) }
-            extractRegexMatches(html, """src=["']([^"']+)["'][^>]*class=["']EmbeddedMediaImage["']""")
+            extractRegexMatches(normalizedHtml, """src=["']([^"']+)["'][^>]*class=["']EmbeddedMediaImage["']""")
                 .map(::decodeEscapes)
                 .forEach { foundPhotos.add(it) }
 
-            if (foundVideos.isNotEmpty() || foundPhotos.isNotEmpty()) break
+            // Only stop early once an actual VIDEO stream is found (otherwise keep checking endpoints for Reel video!)
+            if (foundVideos.isNotEmpty()) break
         }
 
         val items = mutableListOf<DownloadableMedia>()
@@ -730,7 +830,14 @@ class MediaUrlResolver(
                 if (code in 300..399) {
                     val loc = conn.getHeaderField("Location") ?: return current
                     val next = resolveRelativeUrl(current, loc)
+                    val lowerNext = next.lowercase(Locale.ROOT)
                     if (!isSafePublicTarget(next) || next == current) return current
+                    // Do not replace a clean share URL with a login wall or captcha page
+                    if (lowerNext.contains("/login") || lowerNext.contains("/verify") ||
+                        lowerNext.contains("captcha") || lowerNext.contains("/checkpoint")
+                    ) {
+                        return current
+                    }
                     current = next
                 } else {
                     return current
@@ -781,7 +888,8 @@ class MediaUrlResolver(
         userAgent: String,
         referer: String? = null,
         acceptLanguage: String = "en-US,en;q=0.9",
-        timeoutMs: Int = 12_000
+        timeoutMs: Int = 12_000,
+        extraHeaders: Map<String, String> = emptyMap()
     ): HttpTextResult? {
         var current = url
         val cookieJar = linkedMapOf<String, String>()
@@ -800,6 +908,7 @@ class MediaUrlResolver(
                 conn.setRequestProperty("Sec-Fetch-Mode", "navigate")
                 conn.setRequestProperty("Sec-Fetch-Site", if (referer != null) "same-origin" else "none")
                 if (!referer.isNullOrBlank()) conn.setRequestProperty("Referer", referer)
+                extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
                 if (cookieJar.isNotEmpty()) {
                     conn.setRequestProperty("Cookie", cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" })
                 }
@@ -976,7 +1085,7 @@ class MediaUrlResolver(
         }
 
         fun extractInstagramShortcode(url: String): String? {
-            val regex = Regex("""instagram\.com/(?:share/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            val regex = Regex("""instagram\.com/(?:share/)?(?:reel|reels|r|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
             return regex.find(url)?.groupValues?.getOrNull(1)
         }
 
@@ -1005,18 +1114,24 @@ class MediaUrlResolver(
 
         fun decodeEscapes(raw: String): String {
             var s = raw
-            s = s.replace("\\/", "/")
-            s = s.replace("\\u0026", "&")
-            s = s.replace("\\u0025", "%")
-            s = s.replace("\\u003d", "=")
-            s = s.replace("\\u003D", "=")
-            s = s.replace("\\u002F", "/")
-            s = s.replace("\\u002f", "/")
+            repeat(2) {
+                s = s.replace("""\\\/""", "/")
+                s = s.replace("""\\/""", "/")
+                s = s.replace("""\/""", "/")
+                s = s.replace("""\\u0026""", "&")
+                s = s.replace("""\u0026""", "&")
+                s = s.replace("""\u0025""", "%")
+                s = s.replace("""\u003d""", "=")
+                s = s.replace("""\u003D""", "=")
+                s = s.replace("""\u002F""", "/")
+                s = s.replace("""\u002f""", "/")
+                s = s.replace("""\"""", "\"")
+            }
             s = s.replace("&amp;", "&")
             s = s.replace("&#x2F;", "/")
             s = s.replace("&#x3D;", "=")
             s = s.replace("&#038;", "&")
-            return s.trim()
+            return s.trim().trim('"', '\\')
         }
 
         fun sanitizeFileName(raw: String, fallback: String = "media"): String {
@@ -1116,11 +1231,54 @@ class MediaUrlResolver(
 
         private fun extractVersionedMediaUrls(html: String, containerKey: String): List<String> {
             val results = linkedSetOf<String>()
-            val pattern = Regex(""""$containerKey"\s*:\s*(?:\{"candidates"\s*:\s*)?\[\s*\{[^]]*?"url"\s*:\s*"((?:\\.|[^"\\])+)"""")
-            pattern.findAll(html).forEach { m ->
-                val decoded = decodeEscapes(m.groupValues[1])
-                if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
-                    results.add(decoded)
+            val marker = """"$containerKey""""
+            val urlRegex = Regex(""""url"\s*:\s*"((?:\\.|[^"\\])+)"""")
+            var searchFrom = 0
+            while (searchFrom < html.length) {
+                val idx = html.indexOf(marker, searchFrom)
+                if (idx < 0) break
+                val colonIdx = html.indexOf(':', idx + marker.length)
+                if (colonIdx < 0) break
+                val arrayStart = html.indexOf('[', colonIdx)
+                if (arrayStart < 0 || arrayStart - colonIdx > 48) {
+                    searchFrom = idx + marker.length
+                    continue
+                }
+                var depth = 0
+                var inStr = false
+                var esc = false
+                var arrayEnd = -1
+                for (i in arrayStart until minOf(html.length, arrayStart + 16_000)) {
+                    val c = html[i]
+                    if (inStr) {
+                        if (esc) esc = false
+                        else if (c == '\\') esc = true
+                        else if (c == '"') inStr = false
+                    } else {
+                        when (c) {
+                            '"' -> inStr = true
+                            '[' -> depth++
+                            ']' -> {
+                                depth--
+                                if (depth == 0) {
+                                    arrayEnd = i
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if (arrayEnd > arrayStart) {
+                    val slice = html.substring(arrayStart, arrayEnd + 1)
+                    urlRegex.findAll(slice).forEach { m ->
+                        val decoded = decodeEscapes(m.groupValues[1])
+                        if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
+                            results.add(decoded)
+                        }
+                    }
+                    searchFrom = arrayEnd + 1
+                } else {
+                    searchFrom = idx + marker.length
                 }
             }
             return results.toList()

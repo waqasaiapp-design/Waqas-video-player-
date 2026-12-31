@@ -266,10 +266,11 @@ fun DownloaderScreen(
                     onToggleAutoDownload = viewModel::setAutoDownloadEnabled,
                     onPasteClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
-                        if (pasted.isNotEmpty()) {
-                            viewModel.updateUrlInput(pasted)
-                            viewModel.resolveUrl(pasted)
+                        val rawPasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                        val cleaned = com.example.downloader.MediaUrlResolver.extractSafeHttpUrl(rawPasted) ?: rawPasted
+                        if (cleaned.isNotEmpty()) {
+                            viewModel.updateUrlInput(cleaned)
+                            viewModel.resolveUrl(cleaned)
                         } else {
                             viewModel.showMessage("Clipboard is empty.")
                         }
