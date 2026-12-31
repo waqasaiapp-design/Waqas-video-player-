@@ -22,6 +22,7 @@ data class DownloaderUiState(
     val browserProgress: Int = 0,
     val detectedBrowserMedia: List<DownloadableMedia> = emptyList(),
     val selectedFilter: DownloadFilter = DownloadFilter.ALL,
+    val autoDownloadEnabled: Boolean = true,
     val snackbarMessage: String? = null
 )
 
@@ -80,7 +81,28 @@ class DownloaderViewModel(
                     resolveResult = result
                 )
             }
+            if (result is ResolveResult.Success && _uiState.value.autoDownloadEnabled && result.items.isNotEmpty()) {
+                val bestVideo = result.items.firstOrNull { it.kind == MediaKind.VIDEO }
+                val photos = result.items.filter { it.kind == MediaKind.PHOTO }
+                val toEnqueue = when {
+                    bestVideo != null -> listOf(bestVideo)
+                    photos.isNotEmpty() -> photos
+                    else -> listOf(result.items.first())
+                }
+                toEnqueue.forEach { engine.enqueue(it) }
+                val msg = when {
+                    bestVideo != null -> "Downloading video to Gallery..."
+                    photos.size > 1 -> "Downloading ${photos.size} photos to Gallery..."
+                    photos.size == 1 -> "Downloading photo to Gallery..."
+                    else -> "Downloading media..."
+                }
+                _uiState.update { it.copy(snackbarMessage = msg) }
+            }
         }
+    }
+
+    fun setAutoDownloadEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(autoDownloadEnabled = enabled) }
     }
 
     fun clearResult() {

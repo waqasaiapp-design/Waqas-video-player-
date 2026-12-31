@@ -7,14 +7,27 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.regex.Pattern
 
+internal data class HttpTextResult(
+    val body: String,
+    val finalUrl: String,
+    val cookies: String
+)
+
 class MediaUrlResolver(
     private val allowPrivateHostsForTesting: Boolean = false
 ) {
+
+    private val youTubeResolver = YouTubeInnerTubeResolver(
+        fetchPage = { url, ua, referer -> fetchTextWithMeta(url, userAgent = ua, referer = referer) },
+        postJson = { url, body, ua, extra -> postJson(url, body, userAgent = ua, extraHeaders = extra) },
+        isSafePublicTarget = ::isSafePublicTarget
+    )
 
     suspend fun resolve(rawInput: String): ResolveResult = withContext(Dispatchers.IO) {
         val extracted = extractSafeHttpUrl(rawInput)
@@ -31,22 +44,24 @@ class MediaUrlResolver(
             )
         }
 
-        // 1. Check direct media URL by extension or lightweight HEAD/Range probe
+        // 1. Check direct media URL by extension or lightweight HEAD probe
         directMediaProbe(extracted, initialPlatform)?.let { return@withContext it }
 
-        // 2. Follow short-link redirects safely (vt.tiktok.com, fb.watch, youtu.be, etc.)
-        val resolvedUrl = resolveRedirects(extracted)
-        val platform = detectPlatform(resolvedUrl)
+        // 2. Follow short-link redirects safely via GET (TikTok/Facebook/Instagram often reject HEAD)
+        val resolvedUrl = resolveRedirectsViaGet(extracted)
+        val platform = detectPlatform(resolvedUrl).let {
+            if (it == SocialPlatform.WEB && initialPlatform != SocialPlatform.WEB) initialPlatform else it
+        }
 
         if (resolvedUrl != extracted) {
             directMediaProbe(resolvedUrl, platform)?.let { return@withContext it }
         }
 
         when (platform) {
-            SocialPlatform.TIKTOK -> resolveTikTok(resolvedUrl)
-            SocialPlatform.INSTAGRAM -> resolveInstagram(resolvedUrl)
-            SocialPlatform.FACEBOOK -> resolveFacebook(resolvedUrl)
-            SocialPlatform.YOUTUBE -> resolveYouTube(resolvedUrl)
+            SocialPlatform.TIKTOK -> resolveTikTok(resolvedUrl = resolvedUrl, originalUrl = extracted)
+            SocialPlatform.INSTAGRAM -> resolveInstagram(resolvedUrl = resolvedUrl, originalUrl = extracted)
+            SocialPlatform.FACEBOOK -> resolveFacebook(resolvedUrl = resolvedUrl, originalUrl = extracted)
+            SocialPlatform.YOUTUBE -> youTubeResolver.resolve(resolvedUrl)
             SocialPlatform.DIRECT, SocialPlatform.WEB -> resolveGenericPage(resolvedUrl, platform)
         }
     }
@@ -113,28 +128,51 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveTikTok(url: String): ResolveResult {
-        // Primary: TikWM public JSON API (supports HD no-watermark MP4, MP3 audio & photo carousels)
-        val tikWmItems = resolveTikTokViaTikWm(url)
-        if (tikWmItems != null) return tikWmItems
+    private fun resolveTikTok(resolvedUrl: String, originalUrl: String): ResolveResult {
+        val candidatesToQuery = linkedSetOf(resolvedUrl, originalUrl)
 
-        // Fallback: Parse public HTML metadata
-        val html = fetchText(url, userAgent = MOBILE_UA, referer = "https://www.tiktok.com/").orEmpty()
-        if (html.isNotBlank()) {
-            val found = mutableListOf<DownloadableMedia>()
+        // 1. Primary: TikWM public API (GET and POST) across both resolved & short URLs
+        for (candidate in candidatesToQuery) {
+            resolveTikTokViaTikWmGet(candidate)?.let { return it }
+            resolveTikTokViaTikWmPost(candidate)?.let { return it }
+        }
+
+        // 2. Fallback: TikTok embed v2 endpoint when video ID is known
+        val videoId = extractTikTokVideoId(resolvedUrl) ?: extractTikTokVideoId(originalUrl)
+        val htmlTargets = buildList {
+            if (videoId != null) add("https://www.tiktok.com/embed/v2/$videoId")
+            add(resolvedUrl)
+            if (originalUrl != resolvedUrl) add(originalUrl)
+        }
+
+        for (target in htmlTargets) {
+            val res = fetchTextWithMeta(target, userAgent = MOBILE_UA, referer = "https://www.tiktok.com/") ?: continue
+            val html = res.body
+            if (html.isBlank()) continue
+
             val title = extractMetaContent(html, "og:title")
                 ?: extractJsonString(html, "desc")
+                ?: extractTitleTag(html)
                 ?: "TikTok Video"
-            val thumb = extractMetaContent(html, "og:image")
-                ?.let(::decodeEscapes).orEmpty()
+            val thumb = extractMetaContent(html, "og:image")?.let(::decodeEscapes).orEmpty()
 
-            val candidates = linkedSetOf<String>()
-            extractMetaContent(html, "og:video:secure_url")?.let { candidates.add(decodeEscapes(it)) }
-            extractMetaContent(html, "og:video")?.let { candidates.add(decodeEscapes(it)) }
-            extractAllJsonUrls(html, listOf("playAddr", "downloadAddr")).forEach { candidates.add(it) }
+            val videoCandidates = linkedSetOf<String>()
+            extractMetaContent(html, "og:video:secure_url")?.let { videoCandidates.add(decodeEscapes(it)) }
+            extractMetaContent(html, "og:video")?.let { videoCandidates.add(decodeEscapes(it)) }
+            extractAllJsonUrls(html, listOf("playAddr", "downloadAddr", "play_addr")).forEach { videoCandidates.add(it) }
+            extractRegexMatches(html, """<video[^>]+src=["']([^"']+)["']""")
+                .map(::decodeEscapes)
+                .forEach { videoCandidates.add(it) }
 
-            candidates.filter(::isSafePublicTarget).forEachIndexed { idx, mediaUrl ->
-                found.add(
+            val headers = buildMap {
+                put("User-Agent", MOBILE_UA)
+                put("Referer", "https://www.tiktok.com/")
+                if (res.cookies.isNotBlank()) put("Cookie", res.cookies)
+            }
+
+            val found = videoCandidates
+                .filter(::isSafePublicTarget)
+                .mapIndexed { idx, mediaUrl ->
                     DownloadableMedia(
                         id = shortHash(mediaUrl),
                         title = title,
@@ -144,188 +182,214 @@ class MediaUrlResolver(
                         qualityLabel = if (idx == 0) "HD Video" else "Video Option ${idx + 1}",
                         formatLabel = "MP4",
                         kind = MediaKind.VIDEO,
-                        headers = mapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.tiktok.com/"),
+                        headers = headers,
                         platform = SocialPlatform.TIKTOK,
-                        pageUrl = url
+                        pageUrl = resolvedUrl
                     )
-                )
-            }
+                }
 
             if (found.isNotEmpty()) {
                 return ResolveResult.Success(
-                    pageTitle = title,
+                    pageTitle = title.take(100),
                     thumbnailUrl = thumb,
                     platform = SocialPlatform.TIKTOK,
-                    pageUrl = url,
+                    pageUrl = resolvedUrl,
                     items = found
                 )
             }
         }
 
         return ResolveResult.NeedsBrowser(
-            url = url,
+            url = resolvedUrl,
             platform = SocialPlatform.TIKTOK,
             reason = "TikTok blocked automatic extraction for this link. Open it in Smart Browser to play and capture the video directly."
         )
     }
 
-    private fun resolveTikTokViaTikWm(url: String): ResolveResult.Success? {
+    private fun resolveTikTokViaTikWmGet(url: String): ResolveResult.Success? {
         return runCatching {
             val encoded = URLEncoder.encode(url, "UTF-8")
             val apiUrl = "https://www.tikwm.com/api/?url=$encoded&hd=1"
-            val jsonText = fetchText(apiUrl, userAgent = DESKTOP_UA, timeoutMs = 12_000) ?: return null
-            val root = JSONObject(jsonText)
-            if (root.optInt("code", -1) != 0) return null
-            val data = root.optJSONObject("data") ?: return null
-
-            val title = data.optString("title").ifBlank { "TikTok Media" }.take(100)
-            val author = data.optJSONObject("author")?.optString("nickname").orEmpty()
-                .ifBlank { data.optJSONObject("author")?.optString("unique_id").orEmpty() }
-            val cover = data.optString("cover").ifBlank { data.optString("origin_cover") }
-            val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.tikwm.com/")
-
-            val items = mutableListOf<DownloadableMedia>()
-
-            // Photo carousel support
-            val images = data.optJSONArray("images")
-            if (images != null && images.length() > 0) {
-                for (i in 0 until images.length()) {
-                    val imgUrl = images.optString(i).trim()
-                    if (isSafePublicTarget(imgUrl)) {
-                        items.add(
-                            DownloadableMedia(
-                                id = shortHash(imgUrl),
-                                title = "${title}_photo_${i + 1}",
-                                mediaUrl = imgUrl,
-                                thumbnailUrl = imgUrl,
-                                mimeType = "image/jpeg",
-                                qualityLabel = "Photo ${i + 1} of ${images.length()}",
-                                formatLabel = "PHOTO",
-                                kind = MediaKind.PHOTO,
-                                headers = headers,
-                                platform = SocialPlatform.TIKTOK,
-                                pageUrl = url
-                            )
-                        )
-                    }
-                }
-            }
-
-            // Video streams (HD no-watermark, standard no-watermark, watermarked)
-            val hdPlay = data.optString("hdplay").trim()
-            val play = data.optString("play").trim()
-            val wmPlay = data.optString("wmplay").trim()
-            val hdSize = data.optLong("hd_size", -1L)
-            val stdSize = data.optLong("size", -1L)
-
-            if (isSafePublicTarget(hdPlay)) {
-                items.add(
-                    DownloadableMedia(
-                        id = shortHash(hdPlay),
-                        title = title,
-                        mediaUrl = hdPlay,
-                        thumbnailUrl = cover,
-                        mimeType = "video/mp4",
-                        qualityLabel = "HD No Watermark",
-                        formatLabel = "MP4",
-                        kind = MediaKind.VIDEO,
-                        sizeBytesEstimate = hdSize,
-                        headers = headers,
-                        platform = SocialPlatform.TIKTOK,
-                        pageUrl = url
-                    )
-                )
-            }
-            if (isSafePublicTarget(play) && play != hdPlay) {
-                items.add(
-                    DownloadableMedia(
-                        id = shortHash(play),
-                        title = title,
-                        mediaUrl = play,
-                        thumbnailUrl = cover,
-                        mimeType = "video/mp4",
-                        qualityLabel = "Standard No Watermark",
-                        formatLabel = "MP4",
-                        kind = MediaKind.VIDEO,
-                        sizeBytesEstimate = stdSize,
-                        headers = headers,
-                        platform = SocialPlatform.TIKTOK,
-                        pageUrl = url
-                    )
-                )
-            }
-            if (isSafePublicTarget(wmPlay) && items.none { it.kind == MediaKind.VIDEO }) {
-                items.add(
-                    DownloadableMedia(
-                        id = shortHash(wmPlay),
-                        title = title,
-                        mediaUrl = wmPlay,
-                        thumbnailUrl = cover,
-                        mimeType = "video/mp4",
-                        qualityLabel = "Watermarked Video",
-                        formatLabel = "MP4",
-                        kind = MediaKind.VIDEO,
-                        headers = headers,
-                        platform = SocialPlatform.TIKTOK,
-                        pageUrl = url
-                    )
-                )
-            }
-
-            // Original sound / MP3
-            val music = data.optString("music").trim()
-            if (isSafePublicTarget(music)) {
-                items.add(
-                    DownloadableMedia(
-                        id = shortHash(music),
-                        title = "${title}_audio",
-                        mediaUrl = music,
-                        thumbnailUrl = cover,
-                        mimeType = "audio/mpeg",
-                        qualityLabel = "Original Audio",
-                        formatLabel = "MP3",
-                        kind = MediaKind.AUDIO,
-                        headers = headers,
-                        platform = SocialPlatform.TIKTOK,
-                        pageUrl = url
-                    )
-                )
-            }
-
-            if (items.isEmpty()) return null
-            ResolveResult.Success(
-                pageTitle = title,
-                author = author,
-                thumbnailUrl = cover,
-                platform = SocialPlatform.TIKTOK,
-                pageUrl = url,
-                items = items
-            )
+            val jsonText = fetchTextWithMeta(
+                url = apiUrl,
+                userAgent = DESKTOP_UA,
+                referer = "https://www.tikwm.com/",
+                timeoutMs = 12_000
+            )?.body ?: return null
+            parseTikWmResponse(jsonText, url)
         }.getOrNull()
     }
 
-    private fun resolveInstagram(url: String): ResolveResult {
-        val shortcode = extractInstagramShortcode(url)
+    private fun resolveTikTokViaTikWmPost(url: String): ResolveResult.Success? {
+        return runCatching {
+            val encoded = URLEncoder.encode(url, "UTF-8")
+            val jsonText = postForm(
+                url = "https://www.tikwm.com/api/",
+                formBody = "url=$encoded&hd=1",
+                userAgent = DESKTOP_UA,
+                referer = "https://www.tikwm.com/"
+            ) ?: return null
+            parseTikWmResponse(jsonText, url)
+        }.getOrNull()
+    }
+
+    private fun parseTikWmResponse(jsonText: String, pageUrl: String): ResolveResult.Success? {
+        val root = JSONObject(jsonText)
+        if (root.optInt("code", -1) != 0) return null
+        val data = root.optJSONObject("data") ?: return null
+
+        val title = data.optString("title").ifBlank { "TikTok Media" }.take(100)
+        val author = data.optJSONObject("author")?.optString("nickname").orEmpty()
+            .ifBlank { data.optJSONObject("author")?.optString("unique_id").orEmpty() }
+        val cover = normalizeTikWmUrl(data.optString("cover").ifBlank { data.optString("origin_cover") })
+        val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.tikwm.com/")
+
+        val items = mutableListOf<DownloadableMedia>()
+
+        // Photo carousel support
+        val images = data.optJSONArray("images")
+        if (images != null && images.length() > 0) {
+            for (i in 0 until images.length()) {
+                val imgUrl = normalizeTikWmUrl(images.optString(i))
+                if (isSafePublicTarget(imgUrl)) {
+                    items.add(
+                        DownloadableMedia(
+                            id = shortHash(imgUrl),
+                            title = "${title}_photo_${i + 1}",
+                            mediaUrl = imgUrl,
+                            thumbnailUrl = imgUrl,
+                            mimeType = "image/jpeg",
+                            qualityLabel = "Photo ${i + 1} of ${images.length()}",
+                            formatLabel = "PHOTO",
+                            kind = MediaKind.PHOTO,
+                            headers = headers,
+                            platform = SocialPlatform.TIKTOK,
+                            pageUrl = pageUrl
+                        )
+                    )
+                }
+            }
+        }
+
+        // Video streams (HD no-watermark, standard no-watermark, watermarked)
+        val hdPlay = normalizeTikWmUrl(data.optString("hdplay"))
+        val play = normalizeTikWmUrl(data.optString("play"))
+        val wmPlay = normalizeTikWmUrl(data.optString("wmplay"))
+        val hdSize = data.optLong("hd_size", -1L)
+        val stdSize = data.optLong("size", -1L)
+
+        if (isSafePublicTarget(hdPlay)) {
+            items.add(
+                DownloadableMedia(
+                    id = shortHash(hdPlay),
+                    title = title,
+                    mediaUrl = hdPlay,
+                    thumbnailUrl = cover,
+                    mimeType = "video/mp4",
+                    qualityLabel = "HD No Watermark",
+                    formatLabel = "MP4",
+                    kind = MediaKind.VIDEO,
+                    sizeBytesEstimate = hdSize,
+                    headers = headers,
+                    platform = SocialPlatform.TIKTOK,
+                    pageUrl = pageUrl
+                )
+            )
+        }
+        if (isSafePublicTarget(play) && play != hdPlay) {
+            items.add(
+                DownloadableMedia(
+                    id = shortHash(play),
+                    title = title,
+                    mediaUrl = play,
+                    thumbnailUrl = cover,
+                    mimeType = "video/mp4",
+                    qualityLabel = "Standard No Watermark",
+                    formatLabel = "MP4",
+                    kind = MediaKind.VIDEO,
+                    sizeBytesEstimate = stdSize,
+                    headers = headers,
+                    platform = SocialPlatform.TIKTOK,
+                    pageUrl = pageUrl
+                )
+            )
+        }
+        if (isSafePublicTarget(wmPlay) && items.none { it.kind == MediaKind.VIDEO }) {
+            items.add(
+                DownloadableMedia(
+                    id = shortHash(wmPlay),
+                    title = title,
+                    mediaUrl = wmPlay,
+                    thumbnailUrl = cover,
+                    mimeType = "video/mp4",
+                    qualityLabel = "Watermarked Video",
+                    formatLabel = "MP4",
+                    kind = MediaKind.VIDEO,
+                    headers = headers,
+                    platform = SocialPlatform.TIKTOK,
+                    pageUrl = pageUrl
+                )
+            )
+        }
+
+        // Original sound / MP3
+        val music = normalizeTikWmUrl(data.optString("music"))
+        if (isSafePublicTarget(music)) {
+            items.add(
+                DownloadableMedia(
+                    id = shortHash(music),
+                    title = "${title}_audio",
+                    mediaUrl = music,
+                    thumbnailUrl = cover,
+                    mimeType = "audio/mpeg",
+                    qualityLabel = "Original Audio",
+                    formatLabel = "MP3",
+                    kind = MediaKind.AUDIO,
+                    headers = headers,
+                    platform = SocialPlatform.TIKTOK,
+                    pageUrl = pageUrl
+                )
+            )
+        }
+
+        if (items.isEmpty()) return null
+        return ResolveResult.Success(
+            pageTitle = title,
+            author = author,
+            thumbnailUrl = cover,
+            platform = SocialPlatform.TIKTOK,
+            pageUrl = pageUrl,
+            items = items
+        )
+    }
+
+    private fun resolveInstagram(resolvedUrl: String, originalUrl: String): ResolveResult {
+        val shortcode = extractInstagramShortcode(resolvedUrl) ?: extractInstagramShortcode(originalUrl)
         val urlsToTry = buildList {
             if (shortcode != null) {
                 add("https://www.instagram.com/p/$shortcode/embed/captioned/")
                 add("https://www.instagram.com/reel/$shortcode/embed/")
+                add("https://www.instagram.com/p/$shortcode/embed/")
             }
-            add(url)
+            add(resolvedUrl)
+            if (originalUrl != resolvedUrl) add(originalUrl)
         }
 
         val foundVideos = linkedSetOf<String>()
         val foundPhotos = linkedSetOf<String>()
         var title = "Instagram Media"
         var thumb = ""
+        var capturedCookies = ""
 
         for (target in urlsToTry) {
-            val html = fetchText(
+            val res = fetchTextWithMeta(
                 url = target,
                 userAgent = DESKTOP_UA,
                 referer = "https://www.instagram.com/",
                 acceptLanguage = "en-US,en;q=0.9"
             ) ?: continue
+            val html = res.body
+            if (res.cookies.isNotBlank()) capturedCookies = res.cookies
 
             extractMetaContent(html, "og:title")?.let { if (it.isNotBlank()) title = it }
             extractMetaContent(html, "og:image")?.let {
@@ -337,12 +401,17 @@ class MediaUrlResolver(
             extractMetaContent(html, "og:video:secure_url")?.let { foundVideos.add(decodeEscapes(it)) }
             extractMetaContent(html, "og:video")?.let { foundVideos.add(decodeEscapes(it)) }
 
-            // JSON video_url / display_url (covers Reels, posts, and sidecar multi-photo carousels)
-            extractAllJsonUrls(html, listOf("video_url")).forEach { foundVideos.add(it) }
+            // JSON video/photo payloads (covers Reels, posts, video_versions, image_versions2, carousels)
+            extractAllJsonUrls(html, listOf("video_url", "contentUrl")).forEach { foundVideos.add(it) }
+            extractVersionedMediaUrls(html, "video_versions").forEach { foundVideos.add(it) }
             extractAllJsonUrls(html, listOf("display_url")).forEach { foundPhotos.add(it) }
+            extractVersionedMediaUrls(html, "image_versions2").forEach { foundPhotos.add(it) }
 
-            // Direct <video src> and EmbeddedMediaImage <img> tags inside embed HTML
+            // Direct <video src>, CDN mp4 script URLs, and EmbeddedMediaImage <img> tags
             extractRegexMatches(html, """<video[^>]+src=["']([^"']+)["']""")
+                .map(::decodeEscapes)
+                .forEach { foundVideos.add(it) }
+            extractRegexMatches(html, """(https?:\\?/\\?/[^"'\s<>]*(?:cdninstagram\.com|fbcdn\.net)[^"'\s<>]*\.mp4[^"'\s<>]*)""")
                 .map(::decodeEscapes)
                 .forEach { foundVideos.add(it) }
             extractRegexMatches(html, """class=["']EmbeddedMediaImage["'][^>]*src=["']([^"']+)["']""")
@@ -356,7 +425,11 @@ class MediaUrlResolver(
         }
 
         val items = mutableListOf<DownloadableMedia>()
-        val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.instagram.com/")
+        val headers = buildMap {
+            put("User-Agent", DESKTOP_UA)
+            put("Referer", "https://www.instagram.com/")
+            if (capturedCookies.isNotBlank()) put("Cookie", capturedCookies)
+        }
 
         foundVideos.filter(::isSafePublicTarget).forEachIndexed { idx, mediaUrl ->
             items.add(
@@ -371,14 +444,19 @@ class MediaUrlResolver(
                     kind = MediaKind.VIDEO,
                     headers = headers,
                     platform = SocialPlatform.INSTAGRAM,
-                    pageUrl = url
+                    pageUrl = resolvedUrl
                 )
             )
         }
 
         val cleanedPhotos = foundPhotos
             .filter(::isSafePublicTarget)
-            .filterNot { it.contains("static.cdninstagram.com") || it.contains("rsrc.php") }
+            .filterNot {
+                it.contains("static.cdninstagram.com") ||
+                    it.contains("rsrc.php") ||
+                    it.contains("s150x150") ||
+                    it.contains("s100x100")
+            }
         cleanedPhotos.forEachIndexed { idx, imgUrl ->
             items.add(
                 DownloadableMedia(
@@ -392,7 +470,7 @@ class MediaUrlResolver(
                     kind = MediaKind.PHOTO,
                     headers = headers,
                     platform = SocialPlatform.INSTAGRAM,
-                    pageUrl = url
+                    pageUrl = resolvedUrl
                 )
             )
         }
@@ -410,7 +488,7 @@ class MediaUrlResolver(
                     kind = MediaKind.PHOTO,
                     headers = headers,
                     platform = SocialPlatform.INSTAGRAM,
-                    pageUrl = url
+                    pageUrl = resolvedUrl
                 )
             )
         }
@@ -420,13 +498,13 @@ class MediaUrlResolver(
                 pageTitle = title.take(100),
                 thumbnailUrl = thumb.ifBlank { items.first().thumbnailUrl },
                 platform = SocialPlatform.INSTAGRAM,
-                pageUrl = url,
+                pageUrl = resolvedUrl,
                 items = items
             )
         }
 
         return ResolveResult.NeedsBrowser(
-            url = url,
+            url = resolvedUrl,
             platform = SocialPlatform.INSTAGRAM,
             title = title,
             thumbnailUrl = thumb,
@@ -434,17 +512,31 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveFacebook(url: String): ResolveResult {
-        val normalized = url.replace("://m.facebook.com/", "://www.facebook.com/")
-        val targets = linkedSetOf(normalized, url)
+    private fun resolveFacebook(resolvedUrl: String, originalUrl: String): ResolveResult {
+        val normalized = resolvedUrl
+            .replace("://m.facebook.com/", "://www.facebook.com/")
+            .replace("://mbasic.facebook.com/", "://www.facebook.com/")
+        val mbasic = normalized.replace("://www.facebook.com/", "://mbasic.facebook.com/")
+        val encodedHref = runCatching { URLEncoder.encode(normalized, "UTF-8") }.getOrDefault("")
+        val embedUrl = if (encodedHref.isNotBlank()) {
+            "https://www.facebook.com/plugins/video.php?href=$encodedHref&show_text=false"
+        } else null
 
-        for (target in targets) {
-            val html = fetchText(
+        val targets = buildList {
+            if (embedUrl != null) add(embedUrl to DESKTOP_UA)
+            add(normalized to DESKTOP_UA)
+            add(mbasic to MOBILE_UA)
+            if (originalUrl != normalized) add(originalUrl to DESKTOP_UA)
+        }.distinctBy { it.first }
+
+        for ((target, ua) in targets) {
+            val res = fetchTextWithMeta(
                 url = target,
-                userAgent = DESKTOP_UA,
+                userAgent = ua,
                 referer = "https://www.facebook.com/",
                 acceptLanguage = "en-US,en;q=0.9"
             ) ?: continue
+            val html = res.body
 
             val title = extractMetaContent(html, "og:title")
                 ?: extractTitleTag(html)
@@ -454,15 +546,24 @@ class MediaUrlResolver(
             val hdUrls = linkedSetOf<String>()
             val sdUrls = linkedSetOf<String>()
 
-            extractAllJsonUrls(html, listOf("browser_native_hd_url", "playable_url_quality_hd", "hd_src", "hd_src_no_ratelimit"))
+            extractAllJsonUrls(html, listOf("browser_native_hd_url", "playable_url_quality_hd", "hd_src_no_ratelimit", "hd_src"))
                 .forEach { hdUrls.add(it) }
-            extractAllJsonUrls(html, listOf("browser_native_sd_url", "playable_url", "sd_src", "sd_src_no_ratelimit"))
+            extractAllJsonUrls(html, listOf("browser_native_sd_url", "playable_url", "sd_src_no_ratelimit", "sd_src"))
                 .forEach { sdUrls.add(it) }
 
             extractMetaContent(html, "og:video:secure_url")?.let { sdUrls.add(decodeEscapes(it)) }
             extractMetaContent(html, "og:video")?.let { sdUrls.add(decodeEscapes(it)) }
 
-            val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.facebook.com/")
+            // mbasic /video_redirect/?src=... direct MP4 redirects
+            extractRegexMatches(html, """/video_redirect/\?src=([^"'&\s]+)""")
+                .mapNotNull { runCatching { URLDecoder.decode(decodeEscapes(it), "UTF-8") }.getOrNull() }
+                .forEach { sdUrls.add(it) }
+
+            val headers = buildMap {
+                put("User-Agent", ua)
+                put("Referer", "https://www.facebook.com/")
+                if (res.cookies.isNotBlank()) put("Cookie", res.cookies)
+            }
             val items = mutableListOf<DownloadableMedia>()
 
             hdUrls.filter(::isSafePublicTarget).firstOrNull()?.let { hd ->
@@ -478,7 +579,7 @@ class MediaUrlResolver(
                         kind = MediaKind.VIDEO,
                         headers = headers,
                         platform = SocialPlatform.FACEBOOK,
-                        pageUrl = url
+                        pageUrl = resolvedUrl
                     )
                 )
             }
@@ -495,7 +596,7 @@ class MediaUrlResolver(
                         kind = MediaKind.VIDEO,
                         headers = headers,
                         platform = SocialPlatform.FACEBOOK,
-                        pageUrl = url
+                        pageUrl = resolvedUrl
                     )
                 )
             }
@@ -505,104 +606,22 @@ class MediaUrlResolver(
                     pageTitle = title.take(100),
                     thumbnailUrl = thumb,
                     platform = SocialPlatform.FACEBOOK,
-                    pageUrl = url,
+                    pageUrl = resolvedUrl,
                     items = items
                 )
             }
         }
 
         return ResolveResult.NeedsBrowser(
-            url = url,
+            url = resolvedUrl,
             platform = SocialPlatform.FACEBOOK,
             reason = "Facebook required JavaScript or login for this video. Open it in Smart Browser and tap play so the sniffer captures the real MP4 stream."
         )
     }
 
-    private fun resolveYouTube(url: String): ResolveResult {
-        var title = "YouTube Video"
-        var author = ""
-        var thumb = ""
-
-        // 1. Official public oEmbed metadata
-        runCatching {
-            val encoded = URLEncoder.encode(url, "UTF-8")
-            val oembed = fetchText("https://www.youtube.com/oembed?url=$encoded&format=json", DESKTOP_UA, timeoutMs = 10_000)
-            if (oembed != null) {
-                val obj = JSONObject(oembed)
-                title = obj.optString("title").ifBlank { title }
-                author = obj.optString("author_name")
-                thumb = obj.optString("thumbnail_url")
-            }
-        }
-
-        // 2. Check watch page for any direct unencrypted progressive MP4/WebM streams
-        val html = fetchText(url, userAgent = DESKTOP_UA, acceptLanguage = "en-US,en;q=0.9").orEmpty()
-        val items = mutableListOf<DownloadableMedia>()
-        if (html.isNotBlank()) {
-            val playerJson = extractBalancedJson(html, "ytInitialPlayerResponse =")
-            if (playerJson != null) {
-                runCatching {
-                    val root = JSONObject(playerJson)
-                    val videoDetails = root.optJSONObject("videoDetails")
-                    if (videoDetails != null) {
-                        if (title == "YouTube Video") title = videoDetails.optString("title").ifBlank { title }
-                        if (author.isBlank()) author = videoDetails.optString("author")
-                    }
-                    val streaming = root.optJSONObject("streamingData")
-                    val formats = streaming?.optJSONArray("formats")
-                    if (formats != null) {
-                        for (i in 0 until formats.length()) {
-                            val f = formats.optJSONObject(i) ?: continue
-                            val directUrl = f.optString("url").trim()
-                            if (directUrl.isBlank() || !isSafePublicTarget(directUrl)) continue
-                            val rawMime = f.optString("mimeType").substringBefore(';').trim().ifBlank { "video/mp4" }
-                            val quality = f.optString("qualityLabel").ifBlank { f.optString("quality").ifBlank { "MP4" } }
-                            val contentLen = f.optString("contentLength").toLongOrNull() ?: -1L
-                            items.add(
-                                DownloadableMedia(
-                                    id = shortHash(directUrl),
-                                    title = title,
-                                    mediaUrl = directUrl,
-                                    thumbnailUrl = thumb,
-                                    mimeType = rawMime,
-                                    qualityLabel = quality,
-                                    formatLabel = if (rawMime.contains("webm")) "WEBM" else "MP4",
-                                    kind = MediaKind.VIDEO,
-                                    sizeBytesEstimate = contentLen,
-                                    headers = mapOf("User-Agent" to DESKTOP_UA),
-                                    platform = SocialPlatform.YOUTUBE,
-                                    pageUrl = url
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (items.isNotEmpty()) {
-            return ResolveResult.Success(
-                pageTitle = title.take(100),
-                author = author,
-                thumbnailUrl = thumb,
-                platform = SocialPlatform.YOUTUBE,
-                pageUrl = url,
-                items = items.distinctBy { it.mediaUrl }
-            )
-        }
-
-        // Honest handoff: YouTube gates most streams behind ciphered signatures / DASH / Terms.
-        return ResolveResult.NeedsBrowser(
-            url = url,
-            platform = SocialPlatform.YOUTUBE,
-            title = title,
-            thumbnailUrl = thumb,
-            reason = "YouTube protects most direct stream links behind signed/encrypted playback. Open it in Smart Browser to watch or detect any direct playable stream."
-        )
-    }
-
     private fun resolveGenericPage(url: String, platform: SocialPlatform): ResolveResult {
-        val html = fetchText(url, userAgent = DESKTOP_UA).orEmpty()
+        val res = fetchTextWithMeta(url, userAgent = DESKTOP_UA)
+        val html = res?.body.orEmpty()
         if (html.isBlank()) {
             return ResolveResult.Error(
                 message = "Unable to load this link. Check your internet connection or open it in Smart Browser.",
@@ -630,7 +649,11 @@ class MediaUrlResolver(
         }
 
         val items = mutableListOf<DownloadableMedia>()
-        val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to url)
+        val headers = buildMap {
+            put("User-Agent", DESKTOP_UA)
+            put("Referer", url)
+            res?.cookies?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+        }
         foundVideos.filter(::isSafePublicTarget).forEachIndexed { idx, mediaUrl ->
             items.add(
                 DownloadableMedia(
@@ -686,17 +709,23 @@ class MediaUrlResolver(
         }
     }
 
-    private fun resolveRedirects(url: String, maxHops: Int = 6): String {
+    private fun resolveRedirectsViaGet(url: String, maxHops: Int = 7): String {
         var current = url
         repeat(maxHops) {
             if (!isSafePublicTarget(current)) return current
             val conn = runCatching { (URL(current).openConnection() as HttpURLConnection) }.getOrNull() ?: return current
             try {
                 conn.instanceFollowRedirects = false
-                conn.requestMethod = "HEAD"
+                conn.requestMethod = "GET"
                 conn.connectTimeout = 8_000
                 conn.readTimeout = 8_000
-                conn.setRequestProperty("User-Agent", DESKTOP_UA)
+                conn.setRequestProperty("User-Agent", MOBILE_UA)
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                conn.setRequestProperty("Sec-Fetch-Dest", "document")
+                conn.setRequestProperty("Sec-Fetch-Mode", "navigate")
+                conn.setRequestProperty("Sec-Fetch-Site", "none")
+
                 val code = conn.responseCode
                 if (code in 300..399) {
                     val loc = conn.getHeaderField("Location") ?: return current
@@ -747,15 +776,16 @@ class MediaUrlResolver(
         }
     }
 
-    private fun fetchText(
+    internal fun fetchTextWithMeta(
         url: String,
         userAgent: String,
         referer: String? = null,
         acceptLanguage: String = "en-US,en;q=0.9",
         timeoutMs: Int = 12_000
-    ): String? {
+    ): HttpTextResult? {
         var current = url
-        repeat(6) {
+        val cookieJar = linkedMapOf<String, String>()
+        repeat(7) {
             if (!isSafePublicTarget(current)) return null
             val conn = runCatching { (URL(current).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
             try {
@@ -766,28 +796,28 @@ class MediaUrlResolver(
                 conn.setRequestProperty("User-Agent", userAgent)
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
                 conn.setRequestProperty("Accept-Language", acceptLanguage)
+                conn.setRequestProperty("Sec-Fetch-Dest", "document")
+                conn.setRequestProperty("Sec-Fetch-Mode", "navigate")
+                conn.setRequestProperty("Sec-Fetch-Site", if (referer != null) "same-origin" else "none")
                 if (!referer.isNullOrBlank()) conn.setRequestProperty("Referer", referer)
+                if (cookieJar.isNotEmpty()) {
+                    conn.setRequestProperty("Cookie", cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" })
+                }
 
                 val code = conn.responseCode
+                collectCookies(conn, cookieJar)
                 if (code in 300..399) {
                     val loc = conn.getHeaderField("Location") ?: return null
                     current = resolveRelativeUrl(current, loc)
                     return@repeat
                 }
                 if (code !in 200..299) return null
-                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    val sb = StringBuilder()
-                    val buf = CharArray(8192)
-                    var total = 0
-                    val maxChars = 1_600_000
-                    while (total < maxChars) {
-                        val n = reader.read(buf)
-                        if (n <= 0) break
-                        sb.appendRange(buf, 0, n)
-                        total += n
-                    }
-                    sb.toString()
-                }
+                val body = readLimitedUtf8(conn)
+                return HttpTextResult(
+                    body = body,
+                    finalUrl = current,
+                    cookies = cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                )
             } catch (_: Throwable) {
                 return null
             } finally {
@@ -796,6 +826,95 @@ class MediaUrlResolver(
         }
         return null
     }
+
+    private fun postForm(
+        url: String,
+        formBody: String,
+        userAgent: String,
+        referer: String? = null,
+        timeoutMs: Int = 12_000
+    ): String? {
+        if (!isSafePublicTarget(url)) return null
+        val conn = runCatching { (URL(url).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
+        return try {
+            val bytes = formBody.toByteArray(Charsets.UTF_8)
+            conn.instanceFollowRedirects = true
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.setRequestProperty("User-Agent", userAgent)
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
+            if (!referer.isNullOrBlank()) conn.setRequestProperty("Referer", referer)
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.outputStream.use { it.write(bytes) }
+            if (conn.responseCode in 200..299) readLimitedUtf8(conn) else null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    internal fun postJson(
+        url: String,
+        jsonBody: String,
+        userAgent: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        timeoutMs: Int = 12_000
+    ): String? {
+        if (!isSafePublicTarget(url)) return null
+        val conn = runCatching { (URL(url).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
+        return try {
+            val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+            conn.instanceFollowRedirects = true
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.setRequestProperty("User-Agent", userAgent)
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            conn.setRequestProperty("Accept", "application/json,*/*")
+            extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.outputStream.use { it.write(bytes) }
+            if (conn.responseCode in 200..299) readLimitedUtf8(conn) else null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun collectCookies(conn: HttpURLConnection, jar: MutableMap<String, String>) {
+        val setCookies = conn.headerFields.entries
+            .filter { it.key != null && it.key.equals("Set-Cookie", ignoreCase = true) }
+            .flatMap { it.value }
+        for (raw in setCookies) {
+            val firstPair = raw.substringBefore(';').trim()
+            val eqIdx = firstPair.indexOf('=')
+            if (eqIdx > 0) {
+                val name = firstPair.substring(0, eqIdx).trim()
+                val value = firstPair.substring(eqIdx + 1).trim()
+                if (name.isNotEmpty()) jar[name] = value
+            }
+        }
+    }
+
+    private fun readLimitedUtf8(conn: HttpURLConnection, maxChars: Int = 1_600_000): String =
+        conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val sb = StringBuilder()
+            val buf = CharArray(8192)
+            var total = 0
+            while (total < maxChars) {
+                val n = reader.read(buf)
+                if (n <= 0) break
+                sb.appendRange(buf, 0, n)
+                total += n
+            }
+            sb.toString()
+        }
 
     fun isSafePublicTarget(rawUrl: String): Boolean {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
@@ -857,8 +976,31 @@ class MediaUrlResolver(
         }
 
         fun extractInstagramShortcode(url: String): String? {
-            val regex = Regex("""instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            val regex = Regex("""instagram\.com/(?:share/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
             return regex.find(url)?.groupValues?.getOrNull(1)
+        }
+
+        fun extractTikTokVideoId(url: String): String? {
+            val patterns = listOf(
+                Regex("""tiktok\.com/@[^/]+/video/(\d+)""", RegexOption.IGNORE_CASE),
+                Regex("""tiktok\.com/v/(\d+)""", RegexOption.IGNORE_CASE),
+                Regex("""tiktok\.com/embed/(?:v2/)?(\d+)""", RegexOption.IGNORE_CASE)
+            )
+            for (p in patterns) {
+                p.find(url)?.groupValues?.getOrNull(1)?.let { return it }
+            }
+            return null
+        }
+
+        internal fun normalizeTikWmUrl(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            return when {
+                trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+                trimmed.startsWith("//") -> "https:$trimmed"
+                trimmed.startsWith("/") -> "https://www.tikwm.com$trimmed"
+                else -> trimmed
+            }
         }
 
         fun decodeEscapes(raw: String): String {
@@ -972,13 +1114,25 @@ class MediaUrlResolver(
             return results.toList()
         }
 
+        private fun extractVersionedMediaUrls(html: String, containerKey: String): List<String> {
+            val results = linkedSetOf<String>()
+            val pattern = Regex(""""$containerKey"\s*:\s*(?:\{"candidates"\s*:\s*)?\[\s*\{[^]]*?"url"\s*:\s*"((?:\\.|[^"\\])+)"""")
+            pattern.findAll(html).forEach { m ->
+                val decoded = decodeEscapes(m.groupValues[1])
+                if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
+                    results.add(decoded)
+                }
+            }
+            return results.toList()
+        }
+
         private fun extractRegexMatches(html: String, pattern: String): List<String> =
             Regex(pattern, RegexOption.IGNORE_CASE)
                 .findAll(html)
                 .mapNotNull { it.groupValues.getOrNull(1) }
                 .toList()
 
-        private fun extractBalancedJson(source: String, marker: String): String? {
+        internal fun extractBalancedJson(source: String, marker: String): String? {
             val idx = source.indexOf(marker)
             if (idx < 0) return null
             val start = source.indexOf('{', idx + marker.length)

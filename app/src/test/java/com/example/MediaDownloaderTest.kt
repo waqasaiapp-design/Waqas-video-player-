@@ -8,6 +8,7 @@ import com.example.downloader.MediaKind
 import com.example.downloader.MediaUrlResolver
 import com.example.downloader.ResolveResult
 import com.example.downloader.SocialPlatform
+import com.example.downloader.YouTubeInnerTubeResolver
 import com.example.downloader.formatByteSize
 import com.example.downloader.formatEta
 import com.example.downloader.formatSpeed
@@ -58,12 +59,32 @@ class MediaDownloaderTest {
     }
 
     @Test
-    fun extractInstagramShortcode_handlesReelReelsPostAndTv() {
+    fun extractInstagramShortcode_handlesReelReelsPostTvAndShareLinks() {
         assertEquals("C9abc_123", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/reel/C9abc_123/?igsh=x"))
         assertEquals("C9def-456", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/reels/C9def-456/"))
         assertEquals("C9ghi789", MediaUrlResolver.extractInstagramShortcode("https://instagram.com/p/C9ghi789/"))
         assertEquals("C9jkl000", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/tv/C9jkl000/"))
+        assertEquals("ShareR99", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/share/reel/ShareR99/?igsh=abc"))
+        assertEquals("ShareP88", MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/share/p/ShareP88/"))
         assertNull(MediaUrlResolver.extractInstagramShortcode("https://www.instagram.com/username/"))
+    }
+
+    @Test
+    fun extractYouTubeAndTikTokIds_andNormalizeTikWmUrls() {
+        assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://youtube.com/shorts/dQw4w9WgXcQ?feature=share"))
+        assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5"))
+        assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://youtu.be/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://www.youtube.com/live/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", YouTubeInnerTubeResolver.extractVideoId("https://www.youtube.com/embed/dQw4w9WgXcQ"))
+        assertNull(YouTubeInnerTubeResolver.extractVideoId("https://www.youtube.com/@channel"))
+
+        assertEquals("7401234567890123456", MediaUrlResolver.extractTikTokVideoId("https://www.tiktok.com/@creator/video/7401234567890123456?is_from_webapp=1"))
+        assertEquals("7401234567890123456", MediaUrlResolver.extractTikTokVideoId("https://www.tiktok.com/embed/v2/7401234567890123456"))
+        assertNull(MediaUrlResolver.extractTikTokVideoId("https://vt.tiktok.com/YSJf418vMu/"))
+
+        assertEquals("https://www.tikwm.com/video/media/play/123.mp4", MediaUrlResolver.normalizeTikWmUrl("/video/media/play/123.mp4"))
+        assertEquals("https://cdn.example.com/a.mp4", MediaUrlResolver.normalizeTikWmUrl("//cdn.example.com/a.mp4"))
+        assertEquals("https://cdn.example.com/b.mp4", MediaUrlResolver.normalizeTikWmUrl("https://cdn.example.com/b.mp4"))
     }
 
     @Test
@@ -174,5 +195,46 @@ class MediaDownloaderTest {
 
         val afterToggleOff = store.toggleBookmark("YouTube", "https://m.youtube.com/")
         assertTrue(afterToggleOff.isEmpty())
+    }
+
+    @Test
+    fun resolve_followsGetOnlyRedirectAndForwardsCookies() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+
+        server.createContext("/short") { exchange ->
+            if (exchange.requestMethod.equals("HEAD", ignoreCase = true)) {
+                exchange.sendResponseHeaders(405, -1)
+            } else {
+                exchange.responseHeaders.add("Location", "http://127.0.0.1:$port/final-page")
+                exchange.sendResponseHeaders(302, -1)
+            }
+            exchange.close()
+        }
+        server.createContext("/final-page") { exchange ->
+            val html = """
+                <html><head>
+                  <meta property="og:title" content="Redirected Video" />
+                  <meta property="og:video" content="http://127.0.0.1:$port/clip.mp4" />
+                </head><body>ok</body></html>
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Set-Cookie", "sid=abc123; Path=/; HttpOnly")
+            exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            exchange.sendResponseHeaders(200, html.size.toLong())
+            exchange.responseBody.use { it.write(html) }
+        }
+        server.start()
+
+        try {
+            val resolver = MediaUrlResolver(allowPrivateHostsForTesting = true)
+            val result = resolver.resolve("http://127.0.0.1:$port/short")
+            assertTrue(result is ResolveResult.Success)
+            val success = result as ResolveResult.Success
+            assertEquals("Redirected Video", success.pageTitle)
+            assertEquals("http://127.0.0.1:$port/clip.mp4", success.items.first().mediaUrl)
+            assertEquals("sid=abc123", success.items.first().headers["Cookie"])
+        } finally {
+            server.stop(0)
+        }
     }
 }

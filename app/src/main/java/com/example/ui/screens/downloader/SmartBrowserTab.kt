@@ -229,7 +229,21 @@ fun SmartBrowserTab(
                 var w = im.naturalWidth || im.width || 0;
                 var h = im.naturalHeight || im.height || 0;
                 var src = im.currentSrc || im.src || '';
-                if (src.indexOf('http') === 0 && w >= 420 && h >= 420) {
+                if (im.srcset) {
+                  var parts = im.srcset.split(',');
+                  var bestW = -1;
+                  for (var p = 0; p < parts.length; p++) {
+                    var seg = parts[p].trim().split(/\s+/);
+                    if (seg.length >= 1 && seg[0].indexOf('http') === 0) {
+                      var pw = seg.length >= 2 ? parseInt(seg[1], 10) || 0 : 0;
+                      if (pw >= bestW) {
+                        bestW = pw;
+                        src = seg[0];
+                      }
+                    }
+                  }
+                }
+                if (src.indexOf('http') === 0 && (w >= 320 || h >= 320)) {
                   out.push({t:'p', u:src});
                 }
               }
@@ -709,6 +723,8 @@ fun SmartBrowserTab(
                                             }
                                             if (view != null) {
                                                 scanDomForMedia(view)
+                                                view.postDelayed({ scanDomForMedia(view) }, 1500L)
+                                                view.postDelayed({ scanDomForMedia(view) }, 3500L)
                                             }
                                         }
 
@@ -724,9 +740,20 @@ fun SmartBrowserTab(
                                         ): WebResourceResponse? {
                                             val reqUrl = request?.url?.toString().orEmpty()
                                             if (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) {
+                                                val lowerFull = reqUrl.lowercase(Locale.ROOT)
                                                 val lower = reqUrl.substringBefore('?').lowercase(Locale.ROOT)
-                                                val isDirectVideo = lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov")
-                                                if (isDirectVideo && !lower.contains("init") && !lower.contains("segment")) {
+                                                val isSegmentNoise = lowerFull.contains("bytestart=") ||
+                                                    lower.contains("init") ||
+                                                    lower.contains("segment")
+                                                val isDirectVideo = lower.endsWith(".mp4") ||
+                                                    lower.endsWith(".m4v") ||
+                                                    lower.endsWith(".webm") ||
+                                                    lower.endsWith(".mov") ||
+                                                    (lowerFull.contains("fbcdn.net") && lowerFull.contains(".mp4")) ||
+                                                    (lowerFull.contains("cdninstagram.com") && lowerFull.contains(".mp4")) ||
+                                                    (lowerFull.contains("tiktokcdn") && lowerFull.contains("video")) ||
+                                                    (lowerFull.contains("googlevideo.com/videoplayback") && lowerFull.contains("mime=video"))
+                                                if (isDirectVideo && !isSegmentNoise) {
                                                     val page = latestPageUrl.get()
                                                     val title = latestPageTitle.get().ifBlank { "Captured Video" }
                                                     val cookies = runCatching {

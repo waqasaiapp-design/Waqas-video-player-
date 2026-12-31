@@ -58,6 +58,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -147,9 +148,11 @@ fun DownloaderScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Videos • Reels • Photos • Direct Links",
+                    text = "Videos • Reels • Photos",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             Surface(
@@ -208,7 +211,7 @@ fun DownloaderScreen(
                 val label = when (tab) {
                     DownloaderTab.HOME -> "Home"
                     DownloaderTab.BROWSER -> "Browser"
-                    DownloaderTab.DOWNLOADS -> if (activeCount > 0) "Downloads ($activeCount)" else "Downloads"
+                    DownloaderTab.DOWNLOADS -> if (activeCount > 0) "Queue ($activeCount)" else "Queue"
                 }
                 val icon = when (tab) {
                     DownloaderTab.HOME -> Icons.Rounded.AutoAwesome
@@ -226,7 +229,7 @@ fun DownloaderScreen(
                         .testTag("downloader_tab_${tab.name.lowercase()}")
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
@@ -234,12 +237,12 @@ fun DownloaderScreen(
                             imageVector = icon,
                             contentDescription = null,
                             tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = label,
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -257,8 +260,10 @@ fun DownloaderScreen(
                     urlInput = uiState.urlInput,
                     isResolving = uiState.isResolving,
                     resolveResult = uiState.resolveResult,
+                    autoDownloadEnabled = uiState.autoDownloadEnabled,
                     recentTasks = tasks.take(4),
                     onUrlChange = viewModel::updateUrlInput,
+                    onToggleAutoDownload = viewModel::setAutoDownloadEnabled,
                     onPasteClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
@@ -318,8 +323,10 @@ private fun DownloaderHomeContent(
     urlInput: String,
     isResolving: Boolean,
     resolveResult: ResolveResult?,
+    autoDownloadEnabled: Boolean,
     recentTasks: List<DownloadTask>,
     onUrlChange: (String) -> Unit,
+    onToggleAutoDownload: (Boolean) -> Unit,
     onPasteClick: () -> Unit,
     onClearClick: () -> Unit,
     onFetchClick: () -> Unit,
@@ -493,6 +500,38 @@ private fun DownloaderHomeContent(
                             }
                         }
                     }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onToggleAutoDownload(!autoDownloadEnabled) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-download to Gallery",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Save instantly when you paste or fetch a link",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = autoDownloadEnabled,
+                            onCheckedChange = onToggleAutoDownload,
+                            modifier = Modifier.testTag("downloader_auto_download_switch")
+                        )
+                    }
                 }
             }
         }
@@ -540,7 +579,7 @@ private fun DownloaderHomeContent(
                 ) {
                     PlatformTile(
                         platform = SocialPlatform.TIKTOK,
-                        subtitle = "Videos & Slides",
+                        subtitle = "Videos & Audio",
                         icon = Icons.Rounded.MusicNote,
                         modifier = Modifier.weight(1f),
                         onClick = { onOpenPlatform(SocialPlatform.TIKTOK) }
@@ -566,7 +605,7 @@ private fun DownloaderHomeContent(
                     )
                     PlatformTile(
                         platform = SocialPlatform.YOUTUBE,
-                        subtitle = "Watch & Detect",
+                        subtitle = "Shorts & Video",
                         icon = Icons.Rounded.VideoLibrary,
                         modifier = Modifier.weight(1f),
                         onClick = { onOpenPlatform(SocialPlatform.YOUTUBE) }
@@ -658,14 +697,14 @@ private fun PlatformTile(
             .testTag("platform_tile_${platform.name.lowercase()}")
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(accent.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -673,7 +712,7 @@ private fun PlatformTile(
                     imageVector = icon,
                     contentDescription = platform.displayName,
                     tint = accent,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(19.dp)
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
