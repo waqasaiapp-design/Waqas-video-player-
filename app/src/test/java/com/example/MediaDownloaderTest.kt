@@ -526,4 +526,269 @@ class MediaDownloaderTest {
         assertEquals("HD No Watermark", parsed.items.first().qualityLabel)
         assertTrue(parsed.items.any { it.kind == MediaKind.AUDIO && it.mediaUrl == "https://cdn.example.com/audio.mp3" })
     }
+
+    @Test
+    fun downloadCompletenessHelpers_enforceFullContentRangeAndClenSize() {
+        assertEquals(
+            83_886_080L,
+            com.example.downloader.MediaDownloadEngine.parseTotalFromContentRange("bytes 0-2097151/83886080")
+        )
+        assertEquals(-1L, com.example.downloader.MediaDownloadEngine.parseTotalFromContentRange("bytes 0-100/*"))
+        assertEquals(
+            83_886_080L,
+            com.example.downloader.MediaDownloadEngine.resolveExpectedTotalBytes(
+                contentRangeTotal = 83_886_080L,
+                contentLength = 2_097_152L,
+                urlClen = 10_000_000L,
+                entityTotal = 5_000_000L
+            )
+        )
+        assertEquals(
+            10_000_000L,
+            com.example.downloader.MediaDownloadEngine.resolveExpectedTotalBytes(
+                contentRangeTotal = -1L,
+                contentLength = -1L,
+                urlClen = 10_000_000L,
+                entityTotal = -1L
+            )
+        )
+        assertFalse(com.example.downloader.MediaDownloadEngine.isDownloadComplete(16L * 1024 * 1024, 80L * 1024 * 1024))
+        assertFalse(com.example.downloader.MediaDownloadEngine.isDownloadComplete(0L, 100L))
+        assertTrue(com.example.downloader.MediaDownloadEngine.isDownloadComplete(80L * 1024 * 1024, 80L * 1024 * 1024))
+        assertTrue(com.example.downloader.MediaDownloadEngine.isDownloadComplete(1024L, -1L))
+    }
+
+    @Test
+    fun chunkedDownload_retriesTransientCutoffAndNeverSavesPartialVideoAsCompleted() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = com.example.data.db.AppDatabase.getInstance(context)
+        val engine = com.example.downloader.MediaDownloadEngine(
+            context = context,
+            dao = db.appDao(),
+            allowPrivateHostsForTesting = true
+        )
+
+        val fullData = ByteArray(10_000) { idx -> (idx % 251).toByte() }
+        val chunkSize = 4_000L
+        var transientHit = false
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+
+        server.createContext("/flaky") { ex ->
+            val rangeParam = Regex("""range=(\d+)-(\d+)""").find(ex.requestURI.rawQuery.orEmpty())
+            val start = rangeParam?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val end = (rangeParam?.groupValues?.get(2)?.toIntOrNull() ?: (fullData.size - 1)).coerceAtMost(fullData.size - 1)
+            if (start == 4_000 && !transientHit) {
+                transientHit = true
+                ex.sendResponseHeaders(503, -1)
+                ex.close()
+                return@createContext
+            }
+            val slice = fullData.copyOfRange(start, end + 1)
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.responseHeaders.add("Content-Range", "bytes $start-$end/${fullData.size}")
+            ex.sendResponseHeaders(206, slice.size.toLong())
+            ex.responseBody.use { it.write(slice) }
+        }
+
+        server.createContext("/cut_at_4000") { ex ->
+            val rangeParam = Regex("""range=(\d+)-(\d+)""").find(ex.requestURI.rawQuery.orEmpty())
+            val start = rangeParam?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val end = (rangeParam?.groupValues?.get(2)?.toIntOrNull() ?: (fullData.size - 1)).coerceAtMost(fullData.size - 1)
+            if (start >= 4_000) {
+                ex.sendResponseHeaders(403, -1)
+                ex.close()
+                return@createContext
+            }
+            val slice = fullData.copyOfRange(start, end + 1)
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.responseHeaders.add("Content-Range", "bytes $start-$end/${fullData.size}")
+            ex.sendResponseHeaders(206, slice.size.toLong())
+            ex.responseBody.use { it.write(slice) }
+        }
+        server.start()
+
+        try {
+            val flakyDest = java.io.File(context.cacheDir, "test_flaky_full.mp4")
+            flakyDest.delete()
+            val entity = com.example.data.db.DownloadEntity(
+                id = "test_chunked_1",
+                sourceUrl = "http://127.0.0.1:$port/flaky?clen=${fullData.size}",
+                originalPageUrl = "http://127.0.0.1:$port/flaky",
+                platform = "YOUTUBE",
+                fileName = "test_flaky.mp4",
+                mimeType = "video/mp4",
+                formatLabel = "MP4",
+                qualityLabel = "1080p Video + Audio",
+                isAudioOnly = false,
+                saveLocation = "MOVIES",
+                totalBytes = fullData.size.toLong(),
+                downloadedBytes = 0L,
+                supportsRangeResume = true,
+                status = "DOWNLOADING",
+                createdAtMs = 1L,
+                updatedAtMs = 1L
+            )
+            val okRes = engine.attemptYouTubeChunkedDownload(
+                baseUrl = entity.sourceUrl,
+                headers = mapOf("User-Agent" to "TestUA"),
+                initialEntity = entity,
+                destFile = flakyDest,
+                chunkSizeBytes = chunkSize
+            )
+            assertTrue("Expected transient 503 to be retried to full completion, got $okRes", okRes.javaClass.simpleName == "Downloaded")
+            assertEquals(fullData.size.toLong(), flakyDest.length())
+            assertTrue("Downloaded bytes must match server exactly", fullData.contentEquals(flakyDest.readBytes()))
+            flakyDest.delete()
+
+            val cutDest = java.io.File(context.cacheDir, "test_cut.mp4")
+            cutDest.delete()
+            val cutEntity = entity.copy(
+                id = "test_chunked_2",
+                sourceUrl = "http://127.0.0.1:$port/cut_at_4000?clen=${fullData.size}"
+            )
+            val cutRes = engine.attemptYouTubeChunkedDownload(
+                baseUrl = cutEntity.sourceUrl,
+                headers = mapOf("User-Agent" to "TestUA"),
+                initialEntity = cutEntity,
+                destFile = cutDest,
+                chunkSizeBytes = chunkSize
+            )
+            assertEquals("Permanent cutoff must return Failed instead of saving partial file!", "Failed", cutRes.javaClass.simpleName)
+            assertEquals(4_000L, cutDest.length())
+            cutDest.delete()
+            Unit
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun needsRedirectResolution_skipsCanonicalUrlsAndUnwrapsShortShareLinks() {
+        assertFalse(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                SocialPlatform.YOUTUBE
+            )
+        )
+        assertFalse(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://youtube.com/shorts/dQw4w9WgXcQ",
+                SocialPlatform.YOUTUBE
+            )
+        )
+        assertFalse(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://www.tiktok.com/@creator/video/7401234567890123456",
+                SocialPlatform.TIKTOK
+            )
+        )
+        assertFalse(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://www.instagram.com/reel/C9abc_123/",
+                SocialPlatform.INSTAGRAM
+            )
+        )
+        assertFalse(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://www.facebook.com/reel/123456789/",
+                SocialPlatform.FACEBOOK
+            )
+        )
+        assertFalse(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://cdn.example.com/clip.mp4",
+                SocialPlatform.DIRECT
+            )
+        )
+
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://vt.tiktok.com/YSJbRSaMyL/",
+                SocialPlatform.TIKTOK
+            )
+        )
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://vm.tiktok.com/ZSY12345/",
+                SocialPlatform.TIKTOK
+            )
+        )
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://youtu.be/dQw4w9WgXcQ",
+                SocialPlatform.YOUTUBE
+            )
+        )
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://fb.watch/xyz123/",
+                SocialPlatform.FACEBOOK
+            )
+        )
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://www.facebook.com/share/r/1234/",
+                SocialPlatform.FACEBOOK
+            )
+        )
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://www.instagram.com/share/reel/ShareR99/",
+                SocialPlatform.INSTAGRAM
+            )
+        )
+        assertTrue(
+            MediaUrlResolver.needsRedirectResolution(
+                "https://example.com/post/42",
+                SocialPlatform.WEB
+            )
+        )
+    }
+
+    @Test
+    fun resolve_usesShortTermCacheAndHonorsBypassCache() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        var getHits = 0
+        server.createContext("/cached-page") { ex ->
+            if (ex.requestMethod.equals("GET", ignoreCase = true)) {
+                getHits++
+                val html = """
+                    <html><head>
+                      <meta property="og:title" content="Cached Clip" />
+                      <meta property="og:video" content="http://127.0.0.1:$port/video.mp4" />
+                    </head><body>ok</body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                ex.sendResponseHeaders(200, html.size.toLong())
+                ex.responseBody.use { it.write(html) }
+            } else {
+                ex.sendResponseHeaders(405, -1)
+                ex.close()
+            }
+        }
+        server.start()
+
+        try {
+            val resolver = MediaUrlResolver(allowPrivateHostsForTesting = true)
+            val targetUrl = "http://127.0.0.1:$port/cached-page"
+
+            val first = resolver.resolve(targetUrl)
+            assertTrue(first is ResolveResult.Success)
+            val hitsAfterFirst = getHits
+            assertTrue(hitsAfterFirst >= 1)
+
+            val second = resolver.resolve(targetUrl)
+            assertTrue(second is ResolveResult.Success)
+            assertEquals("Repeat resolve should hit cache without extra network requests", hitsAfterFirst, getHits)
+
+            val bypassed = resolver.resolve(targetUrl, bypassCache = true)
+            assertTrue(bypassed is ResolveResult.Success)
+            assertTrue("bypassCache = true must re-fetch fresh data", getHits > hitsAfterFirst)
+        } finally {
+            server.stop(0)
+        }
+    }
 }

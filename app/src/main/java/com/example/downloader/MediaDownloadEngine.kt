@@ -21,12 +21,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -195,7 +198,7 @@ class MediaDownloadEngine(
         activeJobs[id] = job
     }
 
-    private sealed class StreamAttempt {
+    internal sealed class StreamAttempt {
         data class Downloaded(
             val downloadedBytes: Long,
             val totalBytes: Long,
@@ -228,16 +231,16 @@ class MediaDownloadEngine(
             allowResume = tempFile.exists() && tempFile.length() > 0L
         )
 
-        // If HTTP 403/401/410 (e.g., YouTube PO-token/signature block or expired signed URL on Retry),
+        // If HTTP 403/401/410 or truncated/incomplete stream (e.g., YouTube throttling or expired signed URL),
         // automatically re-resolve originalPageUrl and try fresh verified candidates (including lower-res/progressive MP4)!
         if (attempt is StreamAttempt.Failed &&
-            attempt.httpCode in setOf(401, 403, 410) &&
+            attempt.httpCode in setOf(401, 403, 410, HTTP_INCOMPLETE) &&
             currentEntity.originalPageUrl.isNotBlank() &&
             resolver.isSafePublicTarget(currentEntity.originalPageUrl) &&
             (currentEntity.originalPageUrl != initialUrl ||
                 MediaUrlResolver.isYouTubeMediaHost(currentEntity.originalPageUrl))
         ) {
-            val reResolved = runCatching { resolver.resolve(currentEntity.originalPageUrl) }.getOrNull()
+            val reResolved = runCatching { resolver.resolve(currentEntity.originalPageUrl, bypassCache = true) }.getOrNull()
             if (reResolved is ResolveResult.Success && reResolved.items.isNotEmpty()) {
                 val targetKind = when {
                     currentEntity.saveLocation == "PICTURES" || currentEntity.mimeType.startsWith("image/") -> MediaKind.PHOTO
@@ -301,6 +304,9 @@ class MediaDownloadEngine(
                 MediaUrlResolver.isYouTubeMediaHost(currentEntity.originalPageUrl)
             if (attempt.httpCode == 403 && isYouTube) {
                 throw IllegalStateException("YouTube blocked direct download (HTTP 403). Open in Smart Browser to play and save this video.")
+            }
+            if (attempt.httpCode == HTTP_INCOMPLETE) {
+                throw IllegalStateException(attempt.message.ifBlank { "Download stopped before finishing. Tap Retry to resume." })
             }
             throw IllegalStateException(attempt.message)
         }
@@ -369,35 +375,84 @@ class MediaDownloadEngine(
         }
 
         var lastFailed = StreamAttempt.Failed(0, "Download failed. Please retry.")
+        var resumeFromExisting = allowResume && tempFile.exists() && tempFile.length() > 0L
 
-        for ((idx, headers) in headerVariants.withIndex()) {
-            val useResume = idx == 0 && allowResume && tempFile.exists() && tempFile.length() > 0L
-            val res = attemptDirectDownload(urlToFetch, headers, entity, tempFile, useResume)
-            if (res is StreamAttempt.Downloaded) return res
-            lastFailed = res as StreamAttempt.Failed
-            // Handle HTTP 416 Range Not Satisfiable by clearing stale partial file and restarting cleanly from byte 0
-            if (lastFailed.httpCode == 416 && useResume) {
-                tempFile.delete()
-                val retryFull = attemptDirectDownload(urlToFetch, headers, entity, tempFile, false)
-                if (retryFull is StreamAttempt.Downloaded) return retryFull
-                lastFailed = retryFull as StreamAttempt.Failed
-            }
-            // Only iterate alternate header profiles on 403/401/400
-            if (lastFailed.httpCode !in setOf(400, 401, 403)) {
+        for (headers in headerVariants) {
+            var stalledRetries = 0
+            var beforeAttemptBytes = if (resumeFromExisting && tempFile.exists()) tempFile.length() else 0L
+
+            while (stalledRetries < MAX_RESUME_RETRIES) {
+                coroutineContext.ensureActive()
+                val res = attemptDirectDownload(urlToFetch, headers, entity, tempFile, resumeFromExisting)
+                if (res is StreamAttempt.Downloaded) return res
+                lastFailed = res as StreamAttempt.Failed
+
+                // Handle HTTP 416 Range Not Satisfiable by clearing stale partial file and restarting cleanly from byte 0
+                if (lastFailed.httpCode == 416 && resumeFromExisting) {
+                    tempFile.delete()
+                    resumeFromExisting = false
+                    beforeAttemptBytes = 0L
+                    continue
+                }
+
+                // If the stream made progress before dropping/truncating (e.g., YouTube cut connection at 16 MB),
+                // keep the partial file and auto-resume from the exact byte offset!
+                if (lastFailed.httpCode == HTTP_INCOMPLETE && tempFile.exists() && tempFile.length() > 0L) {
+                    resumeFromExisting = true
+                    val nowBytes = tempFile.length()
+                    if (nowBytes > beforeAttemptBytes) {
+                        beforeAttemptBytes = nowBytes
+                        stalledRetries = 0
+                    } else {
+                        stalledRetries++
+                    }
+                    delay(400L * (stalledRetries + 1))
+                    continue
+                }
+
                 break
+            }
+
+            // If a direct attempt hit 403/401/400/incomplete after saving partial bytes on YouTube,
+            // keep the partial file only when resuming chunked below; otherwise iterate next header variant.
+            if (lastFailed.httpCode !in setOf(400, 401, 403, HTTP_INCOMPLETE)) {
+                break
+            }
+            if (tempFile.exists() && tempFile.length() > 0L && lastFailed.httpCode == HTTP_INCOMPLETE) {
+                resumeFromExisting = true
             }
         }
 
-        // For YouTube googlevideo.com streams returning 403 on open-ended GET, try chunked &range= query-param download
-        if (isYouTubeHost && lastFailed.httpCode == 403) {
-            val chunkHeaderCandidates = listOf(
-                baseHeaders,
-                mapOf("User-Agent" to ANDROID_VR_UA)
-            ).distinct()
-            for (chHeaders in chunkHeaderCandidates) {
-                tempFile.delete()
-                val chunked = attemptYouTubeChunkedDownload(urlToFetch, chHeaders, entity, tempFile)
-                if (chunked is StreamAttempt.Downloaded) return chunked
+        // For YouTube googlevideo.com streams returning 403 or stopping partway through (e.g. 16 MB cap),
+        // use resilient 2 MB chunked &range= (and HTTP Range header fallback) download continuing from partial bytes if present.
+        if (isYouTubeHost && lastFailed.httpCode in setOf(403, HTTP_INCOMPLETE)) {
+            val chunkHeaderCandidates = buildYouTubeHeaderVariants(baseHeaders)
+                .take(4)
+                .distinct()
+            val canContinueFromPartial = tempFile.exists() && tempFile.length() > 0L
+            for (useQueryParam in listOf(true, false)) {
+                for (chHeaders in chunkHeaderCandidates) {
+                    coroutineContext.ensureActive()
+                    val startOffset = if (canContinueFromPartial && tempFile.exists() && tempFile.length() > 0L) {
+                        tempFile.length()
+                    } else {
+                        0L
+                    }
+                    val chunked = attemptYouTubeChunkedDownload(
+                        baseUrl = urlToFetch,
+                        headers = chHeaders,
+                        initialEntity = entity,
+                        destFile = tempFile,
+                        initialOffset = startOffset,
+                        useRangeQueryParam = useQueryParam
+                    )
+                    if (chunked is StreamAttempt.Downloaded) return chunked
+                    lastFailed = chunked as StreamAttempt.Failed
+                    // If server rejected the first chunk with 403 on an empty file, try next variant quickly.
+                    if (lastFailed.httpCode !in setOf(400, 401, 403, HTTP_INCOMPLETE)) {
+                        return lastFailed
+                    }
+                }
             }
         }
 
@@ -413,6 +468,7 @@ class MediaDownloadEngine(
     ): StreamAttempt {
         val existingBytes = if (tryResume && tempFile.exists()) tempFile.length() else 0L
         var entity = initialEntity
+        val urlClen = parseContentLengthFromUrl(urlToFetch)
         val conn = openConnectionFollowingRedirects(urlToFetch, headers, existingBytes)
         try {
             val code = conn.responseCode
@@ -429,13 +485,15 @@ class MediaDownloadEngine(
             }
 
             val isPartial = code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L
+            val contentRangeTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
             val acceptRanges = conn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true || isPartial
             val serverLen = conn.contentLengthLong
-            val totalBytes = when {
-                isPartial && serverLen > 0L -> existingBytes + serverLen
-                serverLen > 0L -> serverLen
-                else -> entity.totalBytes
-            }
+            val totalBytes = resolveExpectedTotalBytes(
+                contentRangeTotal = contentRangeTotal,
+                contentLength = if (isPartial && serverLen > 0L) existingBytes + serverLen else serverLen,
+                urlClen = urlClen,
+                entityTotal = entity.totalBytes
+            )
             val startOffset = if (isPartial) existingBytes else 0L
             val resolvedMime = when {
                 contentType.startsWith("video/") || contentType.startsWith("image/") || contentType.startsWith("audio/") -> contentType
@@ -463,37 +521,70 @@ class MediaDownloadEngine(
             val buffer = ByteArray(32 * 1024)
             var lastTickMs = System.currentTimeMillis()
             var bytesSinceTick = 0L
+            var streamError: Throwable? = null
 
-            conn.inputStream.use { input ->
-                FileOutputStream(tempFile, isPartial).use { output ->
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        bytesSinceTick += read
+            try {
+                conn.inputStream.use { input ->
+                    FileOutputStream(tempFile, isPartial).use { output ->
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            bytesSinceTick += read
 
-                        val now = System.currentTimeMillis()
-                        val elapsed = now - lastTickMs
-                        if (elapsed >= 300L) {
-                            val speed = if (elapsed > 0L) (bytesSinceTick * 1000L) / elapsed else 0L
-                            val eta = if (speed > 0L && totalBytes > downloaded) {
-                                (totalBytes - downloaded) / speed
-                            } else -1L
-                            entity = entity.copy(
-                                downloadedBytes = downloaded,
-                                totalBytes = maxOf(totalBytes, downloaded),
-                                speedBytesPerSec = speed,
-                                etaSeconds = eta,
-                                updatedAtMs = now
-                            )
-                            dao.upsertDownload(entity)
-                            lastTickMs = now
-                            bytesSinceTick = 0L
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastTickMs
+                            if (elapsed >= 300L) {
+                                val speed = if (elapsed > 0L) (bytesSinceTick * 1000L) / elapsed else 0L
+                                val eta = if (speed > 0L && totalBytes > downloaded) {
+                                    (totalBytes - downloaded) / speed
+                                } else -1L
+                                entity = entity.copy(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = maxOf(totalBytes, downloaded),
+                                    speedBytesPerSec = speed,
+                                    etaSeconds = eta,
+                                    updatedAtMs = now
+                                )
+                                dao.upsertDownload(entity)
+                                lastTickMs = now
+                                bytesSinceTick = 0L
+                            }
                         }
+                        output.fd.sync()
                     }
-                    output.fd.sync()
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                streamError = err
+                Log.w(TAG, "Direct stream interrupted at $downloaded/$totalBytes bytes: ${err.javaClass.simpleName}: ${err.message}")
+            }
+
+            if (streamError != null) {
+                return StreamAttempt.Failed(
+                    HTTP_INCOMPLETE,
+                    "Connection interrupted at ${formatByteSize(downloaded)}${if (totalBytes > 0L) " of ${formatByteSize(totalBytes)}" else ""}. Tap Retry to resume."
+                )
+            }
+
+            // NEVER mark a partial/truncated download as COMPLETED when totalBytes is known!
+            if (totalBytes > 0L && !isDownloadComplete(downloaded, totalBytes)) {
+                Log.w(TAG, "Direct download stopped early at $downloaded / $totalBytes bytes.")
+                return StreamAttempt.Failed(
+                    HTTP_INCOMPLETE,
+                    "Download stopped at ${formatByteSize(downloaded)} of ${formatByteSize(totalBytes)}. Tap Retry to resume."
+                )
+            }
+
+            // If server responded 206 with unknown totalBytes, we still don't know if more bytes remain.
+            if (code == HttpURLConnection.HTTP_PARTIAL && totalBytes <= 0L && serverLen > 0L) {
+                return StreamAttempt.Failed(
+                    HTTP_INCOMPLETE,
+                    "Server sent only a partial video segment (${formatByteSize(downloaded)}). Tap Retry to resume."
+                )
             }
 
             return if (tempFile.length() > 0L) {
@@ -507,26 +598,53 @@ class MediaDownloadEngine(
             } else {
                 StreamAttempt.Failed(0, "Downloaded file is empty.")
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            return if (tempFile.exists() && tempFile.length() > 0L) {
+                StreamAttempt.Failed(
+                    HTTP_INCOMPLETE,
+                    "Network error after ${formatByteSize(tempFile.length())}: ${err.message ?: "connection dropped"}"
+                )
+            } else {
+                StreamAttempt.Failed(0, err.message ?: "Network error during download.")
+            }
         } finally {
             conn.disconnect()
         }
     }
 
-    private suspend fun attemptYouTubeChunkedDownload(
+    internal suspend fun attemptYouTubeChunkedDownload(
         baseUrl: String,
         headers: Map<String, String>,
         initialEntity: DownloadEntity,
-        destFile: File
+        destFile: File,
+        initialOffset: Long = 0L,
+        useRangeQueryParam: Boolean = true,
+        chunkSizeBytes: Long = YOUTUBE_CHUNK_SIZE_BYTES
     ): StreamAttempt {
-        val knownLen = parseContentLengthFromUrl(baseUrl).takeIf { it > 0L } ?: initialEntity.totalBytes
-        val chunkSize = 8L * 1024L * 1024L
-        var offset = 0L
-        var total = knownLen
+        val urlClen = parseContentLengthFromUrl(baseUrl)
+        var total = resolveExpectedTotalBytes(
+            contentRangeTotal = -1L,
+            contentLength = -1L,
+            urlClen = urlClen,
+            entityTotal = initialEntity.totalBytes
+        )
+        var offset = initialOffset.coerceAtLeast(0L)
+        if (total > 0L && offset > total) {
+            // Stale larger file; restart cleanly
+            destFile.delete()
+            offset = 0L
+        }
         var resolvedMime = initialEntity.mimeType
         var entity = initialEntity
         var lastTickMs = System.currentTimeMillis()
         var bytesSinceTick = 0L
         val buffer = ByteArray(32 * 1024)
+        var consecutiveChunkFailures = 0
+        var finishedCleanly = false
+        var lastHttpCode = 403
+        var lastErrorMsg = "Server returned HTTP 403"
 
         val kind = when {
             resolvedMime.startsWith("image/") || entity.saveLocation == "PICTURES" -> MediaKind.PHOTO
@@ -534,26 +652,64 @@ class MediaDownloadEngine(
             else -> MediaKind.VIDEO
         }
 
-        FileOutputStream(destFile, false).use { output ->
+        val append = offset > 0L && destFile.exists() && destFile.length() == offset
+        if (!append) {
+            offset = 0L
+        }
+
+        FileOutputStream(destFile, append).use { output ->
             while (true) {
-                val endInclusive = if (total > 0L) {
-                    minOf(offset + chunkSize - 1L, total - 1L)
-                } else {
-                    offset + chunkSize - 1L
+                coroutineContext.ensureActive()
+                if (total > 0L && offset >= total) {
+                    finishedCleanly = true
+                    break
                 }
-                if (endInclusive < offset) break
-                val chunkUrl = MediaUrlResolver.appendRangeQueryParam(baseUrl, offset, endInclusive)
-                val conn = openConnectionFollowingRedirects(chunkUrl, headers, 0L)
+                val endInclusive = if (total > 0L) {
+                    minOf(offset + chunkSizeBytes - 1L, total - 1L)
+                } else {
+                    offset + chunkSizeBytes - 1L
+                }
+                if (endInclusive < offset) {
+                    finishedCleanly = total > 0L && offset >= total
+                    break
+                }
+
+                val expectedChunkLen = endInclusive - offset + 1L
+                val chunkUrl = if (useRangeQueryParam) {
+                    MediaUrlResolver.appendRangeQueryParam(baseUrl, offset, endInclusive)
+                } else {
+                    baseUrl
+                }
+                val rangeHeader = if (useRangeQueryParam) null else "bytes=$offset-$endInclusive"
+                var conn: HttpURLConnection? = null
+                var chunkBytes = 0L
+                var chunkSucceeded = false
+
                 try {
+                    conn = openConnectionFollowingRedirects(chunkUrl, headers, 0L, rangeHeader)
                     val code = conn.responseCode
-                    if (code == 416 && offset > 0L) break
-                    if (code !in 200..299) {
-                        return if (offset == 0L) {
-                            StreamAttempt.Failed(code, "Server returned HTTP $code")
-                        } else {
+                    lastHttpCode = code
+
+                    if (code == 416) {
+                        // Range Not Satisfiable: only complete if we already received bytes and total is unknown or reached.
+                        if (offset > 0L && (total <= 0L || offset >= total)) {
+                            finishedCleanly = true
                             break
                         }
+                        lastErrorMsg = "Server returned HTTP 416 at byte $offset"
+                        break
                     }
+
+                    if (code !in 200..299) {
+                        lastErrorMsg = "Server returned HTTP $code"
+                        consecutiveChunkFailures++
+                        if (consecutiveChunkFailures >= MAX_CHUNK_RETRIES) {
+                            break
+                        }
+                        delay(CHUNK_RETRY_BASE_MS * consecutiveChunkFailures)
+                        continue
+                    }
+
                     val ct = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
                     if (ct == "text/html" || ct == "application/xhtml+xml") {
                         return StreamAttempt.Failed(200, "Link returned a web page instead of a media file.")
@@ -561,15 +717,15 @@ class MediaDownloadEngine(
                     if (offset == 0L && (ct.startsWith("video/") || ct.startsWith("audio/"))) {
                         resolvedMime = ct
                     }
-                    val chunkLen = conn.contentLengthLong
-                    if (total <= 0L) {
-                        val crTotal = conn.getHeaderField("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
-                        if (crTotal > 0L) total = crTotal
+                    val crTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                    if (crTotal > 0L && (total <= 0L || crTotal > total)) {
+                        total = crTotal
                     }
+                    val chunkLenHeader = conn.contentLengthLong
 
-                    var chunkBytes = 0L
                     conn.inputStream.use { input ->
                         while (true) {
+                            coroutineContext.ensureActive()
                             val read = input.read(buffer)
                             if (read <= 0) break
                             output.write(buffer, 0, read)
@@ -596,18 +752,70 @@ class MediaDownloadEngine(
                             }
                         }
                     }
-                    if (chunkBytes == 0L) break
-                    if (total > 0L && offset >= total) break
-                    if (chunkLen > 0L && chunkLen < chunkSize && total <= 0L) break
-                    if (chunkBytes < (endInclusive - (offset - chunkBytes) + 1L)) break
+
+                    // Did we make progress on this chunk?
+                    if (chunkBytes > 0L) {
+                        consecutiveChunkFailures = 0
+                        chunkSucceeded = true
+                    }
+
+                    if (total > 0L && offset >= total) {
+                        finishedCleanly = true
+                        break
+                    }
+
+                    // If total is still unknown and server cleanly sent less than a full chunk (tail of file), stop cleanly.
+                    if (total <= 0L && chunkBytes in 1 until expectedChunkLen &&
+                        (chunkLenHeader <= 0L || chunkBytes == chunkLenHeader) &&
+                        code == HttpURLConnection.HTTP_PARTIAL &&
+                        conn.getHeaderField("Content-Range") == null
+                    ) {
+                        finishedCleanly = true
+                        break
+                    }
+
+                    // If total is unknown and server sent a short 200 OK matching Content-Length, we reached EOF.
+                    if (total <= 0L && chunkBytes > 0L && chunkBytes < expectedChunkLen &&
+                        chunkLenHeader == chunkBytes && code == HttpURLConnection.HTTP_OK
+                    ) {
+                        finishedCleanly = true
+                        break
+                    }
+
+                    if (!chunkSucceeded) {
+                        consecutiveChunkFailures++
+                        if (consecutiveChunkFailures >= MAX_CHUNK_RETRIES) {
+                            lastErrorMsg = "Download stalled at ${formatByteSize(offset)}"
+                            break
+                        }
+                        delay(CHUNK_RETRY_BASE_MS * consecutiveChunkFailures)
+                    }
+                    // Otherwise, if chunkBytes < expectedChunkLen while total > offset, simply loop and request the remaining bytes starting at the new `offset`!
+                } catch (ce: CancellationException) {
+                    output.fd.sync()
+                    throw ce
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Chunk failed at offset=$offset/$total: ${err.javaClass.simpleName}: ${err.message}")
+                    if (chunkBytes > 0L) {
+                        consecutiveChunkFailures = 0
+                    } else {
+                        consecutiveChunkFailures++
+                    }
+                    lastErrorMsg = err.message ?: "Connection interrupted"
+                    if (consecutiveChunkFailures >= MAX_CHUNK_RETRIES) {
+                        break
+                    }
+                    delay(CHUNK_RETRY_BASE_MS * consecutiveChunkFailures)
                 } finally {
-                    conn.disconnect()
+                    conn?.disconnect()
                 }
             }
             output.fd.sync()
         }
 
-        return if (destFile.length() > 0L) {
+        // Strict completeness check: NEVER report a truncated YouTube file (like 16.0 MB of a 80 MB video) as COMPLETED!
+        val complete = finishedCleanly && destFile.length() > 0L && isDownloadComplete(offset, total)
+        return if (complete) {
             StreamAttempt.Downloaded(
                 downloadedBytes = offset,
                 totalBytes = maxOf(total, offset),
@@ -615,15 +823,21 @@ class MediaDownloadEngine(
                 kind = kind,
                 usedHeaders = headers
             )
+        } else if (offset > 0L) {
+            StreamAttempt.Failed(
+                HTTP_INCOMPLETE,
+                "Download stopped at ${formatByteSize(offset)}${if (total > 0L) " of ${formatByteSize(total)}" else ""} ($lastErrorMsg). Tap Retry to resume."
+            )
         } else {
-            StreamAttempt.Failed(403, "Server returned HTTP 403")
+            StreamAttempt.Failed(lastHttpCode, lastErrorMsg)
         }
     }
 
     private fun openConnectionFollowingRedirects(
         startUrl: String,
         headers: Map<String, String>,
-        rangeOffset: Long
+        rangeOffset: Long,
+        explicitRangeHeader: String? = null
     ): HttpURLConnection {
         var current = startUrl
         val startHost = runCatching { URL(startUrl).host.lowercase() }.getOrDefault("")
@@ -639,7 +853,7 @@ class MediaDownloadEngine(
             conn.instanceFollowRedirects = false
             conn.requestMethod = "GET"
             conn.connectTimeout = 15_000
-            conn.readTimeout = 25_000
+            conn.readTimeout = 30_000
             conn.setRequestProperty("User-Agent", headers["User-Agent"] ?: MediaUrlResolver.DESKTOP_UA)
             conn.setRequestProperty("Accept", "*/*")
             conn.setRequestProperty("Accept-Encoding", "identity")
@@ -651,8 +865,9 @@ class MediaDownloadEngine(
                 if (k.equals("Cookie", ignoreCase = true) && !sameDomain) return@forEach
                 conn.setRequestProperty(k, v)
             }
-            if (rangeOffset > 0L) {
-                conn.setRequestProperty("Range", "bytes=$rangeOffset-")
+            when {
+                !explicitRangeHeader.isNullOrBlank() -> conn.setRequestProperty("Range", explicitRangeHeader)
+                rangeOffset > 0L -> conn.setRequestProperty("Range", "bytes=$rangeOffset-")
             }
             val code = conn.responseCode
             if (code in 300..399) {
@@ -674,6 +889,7 @@ class MediaDownloadEngine(
     ): Boolean {
         if (!resolver.isSafePublicTarget(audioUrl)) return false
         val isYouTube = MediaUrlResolver.isYouTubeMediaHost(audioUrl)
+        val expectedTotal = parseContentLengthFromUrl(audioUrl)
         val candidates = if (isYouTube) buildYouTubeHeaderVariants(headers) else listOf(headers)
         for (h in candidates) {
             val ok = runCatching {
@@ -682,13 +898,19 @@ class MediaDownloadEngine(
                     if (conn.responseCode !in 200..299) return@runCatching false
                     val ct = conn.contentType?.lowercase().orEmpty()
                     if (ct.startsWith("text/html")) return@runCatching false
+                    val total = resolveExpectedTotalBytes(
+                        contentRangeTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range")),
+                        contentLength = conn.contentLengthLong,
+                        urlClen = expectedTotal,
+                        entityTotal = -1L
+                    )
                     conn.inputStream.use { input ->
                         FileOutputStream(destFile, false).use { out ->
                             input.copyTo(out, 32 * 1024)
                             out.fd.sync()
                         }
                     }
-                    destFile.length() > 0L
+                    destFile.length() > 0L && isDownloadComplete(destFile.length(), total)
                 } finally {
                     conn.disconnect()
                 }
@@ -696,27 +918,62 @@ class MediaDownloadEngine(
             if (ok) return true
         }
         if (isYouTube) {
-            return runCatching {
-                val total = parseContentLengthFromUrl(audioUrl)
-                val chunkUrl = if (total > 0L) {
-                    MediaUrlResolver.appendRangeQueryParam(audioUrl, 0L, total - 1L)
-                } else {
-                    MediaUrlResolver.appendRangeQueryParam(audioUrl, 0L, 16L * 1024L * 1024L - 1L)
-                }
-                val conn = openConnectionFollowingRedirects(chunkUrl, mapOf("User-Agent" to ANDROID_VR_UA), 0L)
-                try {
-                    if (conn.responseCode !in 200..299) return@runCatching false
-                    conn.inputStream.use { input ->
-                        FileOutputStream(destFile, false).use { out ->
-                            input.copyTo(out, 32 * 1024)
-                            out.fd.sync()
+            // Resilient 2 MB chunked audio fallback with NO 16 MB hard cap!
+            for (h in candidates.take(3)) {
+                val chunkedOk = runCatching {
+                    var offset = 0L
+                    var total = expectedTotal
+                    val chunkSize = YOUTUBE_CHUNK_SIZE_BYTES
+                    var failures = 0
+                    val buf = ByteArray(32 * 1024)
+                    val completedLoop = FileOutputStream(destFile, false).use { out ->
+                        while (true) {
+                            if (total > 0L && offset >= total) return@use true
+                            val end = if (total > 0L) minOf(offset + chunkSize - 1L, total - 1L) else offset + chunkSize - 1L
+                            val chunkUrl = MediaUrlResolver.appendRangeQueryParam(audioUrl, offset, end)
+                            val conn = openConnectionFollowingRedirects(chunkUrl, h, 0L)
+                            try {
+                                val code = conn.responseCode
+                                if (code == 416 && offset > 0L && (total <= 0L || offset >= total)) return@use true
+                                if (code !in 200..299) {
+                                    failures++
+                                    if (failures >= MAX_CHUNK_RETRIES) return@use false
+                                    Thread.sleep(CHUNK_RETRY_BASE_MS * failures)
+                                    continue
+                                }
+                                val crTotal = parseTotalFromContentRange(conn.getHeaderField("Content-Range"))
+                                if (crTotal > 0L && crTotal > total) total = crTotal
+                                var chunkBytes = 0L
+                                conn.inputStream.use { input ->
+                                    while (true) {
+                                        val r = input.read(buf)
+                                        if (r <= 0) break
+                                        out.write(buf, 0, r)
+                                        chunkBytes += r
+                                        offset += r
+                                    }
+                                }
+                                if (chunkBytes > 0L) {
+                                    failures = 0
+                                } else {
+                                    failures++
+                                    if (failures >= MAX_CHUNK_RETRIES) return@use false
+                                }
+                                if (total > 0L && offset >= total) return@use true
+                                if (total <= 0L && chunkBytes in 1 until (end - (offset - chunkBytes) + 1L)) {
+                                    return@use true
+                                }
+                            } finally {
+                                conn.disconnect()
+                            }
                         }
+                        @Suppress("UNREACHABLE_CODE")
+                        false
                     }
-                    destFile.length() > 0L
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrDefault(false)
+                    completedLoop && destFile.length() > 0L && isDownloadComplete(destFile.length(), total)
+                }.getOrDefault(false)
+                if (chunkedOk) return true
+            }
         }
         return false
     }
@@ -866,6 +1123,11 @@ class MediaDownloadEngine(
 
     companion object {
         private const val TAG = "MediaDownloadEngine"
+        internal const val HTTP_INCOMPLETE = -2
+        internal const val YOUTUBE_CHUNK_SIZE_BYTES = 2L * 1024L * 1024L
+        private const val MAX_RESUME_RETRIES = 4
+        private const val MAX_CHUNK_RETRIES = 4
+        private const val CHUNK_RETRY_BASE_MS = 500L
         private const val ANDROID_VR_UA =
             "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
@@ -875,6 +1137,31 @@ class MediaDownloadEngine(
         internal fun parseContentLengthFromUrl(rawUrl: String): Long =
             Regex("""[?&]clen=(\d+)""", RegexOption.IGNORE_CASE)
                 .find(rawUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+
+        internal fun parseTotalFromContentRange(header: String?): Long {
+            if (header.isNullOrBlank()) return -1L
+            val totalPart = header.substringAfterLast('/', "").trim()
+            return if (totalPart == "*") -1L else totalPart.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+        }
+
+        internal fun resolveExpectedTotalBytes(
+            contentRangeTotal: Long,
+            contentLength: Long,
+            urlClen: Long,
+            entityTotal: Long
+        ): Long = when {
+            contentRangeTotal > 0L -> contentRangeTotal
+            contentLength > 0L -> contentLength
+            urlClen > 0L -> urlClen
+            entityTotal > 0L -> entityTotal
+            else -> -1L
+        }
+
+        internal fun isDownloadComplete(downloadedBytes: Long, expectedTotalBytes: Long): Boolean {
+            if (downloadedBytes <= 0L) return false
+            if (expectedTotalBytes <= 0L) return true
+            return downloadedBytes >= expectedTotalBytes
+        }
 
         internal fun buildYouTubeHeaderVariants(baseHeaders: Map<String, String>): List<Map<String, String>> {
             val baseUa = baseHeaders["User-Agent"].takeIf { !it.isNullOrBlank() } ?: ANDROID_VR_UA

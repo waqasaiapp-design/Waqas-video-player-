@@ -1,7 +1,14 @@
 package com.example.downloader
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -11,6 +18,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 
 internal data class HttpTextResult(
@@ -24,6 +32,13 @@ class MediaUrlResolver(
     private val cookieProvider: (String) -> String = { "" }
 ) {
 
+    private data class CachedResolve(
+        val result: ResolveResult.Success,
+        val cachedAtMs: Long
+    )
+
+    private val resolveCache = ConcurrentHashMap<String, CachedResolve>()
+
     private val youTubeResolver = YouTubeInnerTubeResolver(
         fetchPage = { url, ua, referer ->
             val ytCookies = mergeCookies("CONSENT=YES+cb", cookieProvider(url))
@@ -31,15 +46,18 @@ class MediaUrlResolver(
                 url = url,
                 userAgent = ua,
                 referer = referer,
+                timeoutMs = FAST_HTTP_TIMEOUT_MS,
                 initialCookies = ytCookies
             )
         },
-        postJson = { url, body, ua, extra -> postJson(url, body, userAgent = ua, extraHeaders = extra) },
+        postJson = { url, body, ua, extra ->
+            postJson(url, body, userAgent = ua, extraHeaders = extra, timeoutMs = FAST_HTTP_TIMEOUT_MS)
+        },
         isSafePublicTarget = ::isSafePublicTarget,
         probeUrl = ::probeMediaStatus
     )
 
-    suspend fun resolve(rawInput: String): ResolveResult = withContext(Dispatchers.IO) {
+    suspend fun resolve(rawInput: String, bypassCache: Boolean = false): ResolveResult = withContext(Dispatchers.IO) {
         val extracted = extractSafeHttpUrl(rawInput)
             ?: return@withContext ResolveResult.Error(
                 message = "Please paste a valid http/https link from YouTube, TikTok, Facebook, Instagram, or a direct media URL."
@@ -54,26 +72,58 @@ class MediaUrlResolver(
             )
         }
 
-        // 1. Check direct media URL by extension or lightweight HEAD probe
-        directMediaProbe(extracted, initialPlatform)?.let { return@withContext it }
-
-        // 2. Follow short-link redirects safely via GET (TikTok/Facebook/Instagram often reject HEAD)
-        val resolvedUrl = resolveRedirectsViaGet(extracted)
-        val platform = detectPlatform(resolvedUrl).let {
-            if (it == SocialPlatform.WEB && initialPlatform != SocialPlatform.WEB) initialPlatform else it
+        if (!bypassCache) {
+            val cached = resolveCache[extracted]
+            if (cached != null && (System.currentTimeMillis() - cached.cachedAtMs) < RESOLVE_CACHE_TTL_MS) {
+                return@withContext cached.result
+            }
         }
 
-        if (resolvedUrl != extracted) {
-            directMediaProbe(resolvedUrl, platform)?.let { return@withContext it }
-        }
+        val outcome = withTimeoutOrNull(GLOBAL_RESOLVE_TIMEOUT_MS) {
+            // 1. Check direct media URL only when URL looks like a direct file or unknown web target
+            //    (skips wasted 4-7s HEAD round-trip on YouTube/TikTok/Instagram/Facebook links).
+            if (shouldProbeDirectMedia(extracted, initialPlatform)) {
+                directMediaProbe(extracted, initialPlatform)?.let { return@withTimeoutOrNull it }
+            }
 
-        when (platform) {
-            SocialPlatform.TIKTOK -> resolveTikTok(resolvedUrl = resolvedUrl, originalUrl = extracted)
-            SocialPlatform.INSTAGRAM -> resolveInstagram(resolvedUrl = resolvedUrl, originalUrl = extracted)
-            SocialPlatform.FACEBOOK -> resolveFacebook(resolvedUrl = resolvedUrl, originalUrl = extracted)
-            SocialPlatform.YOUTUBE -> youTubeResolver.resolve(resolvedUrl)
-            SocialPlatform.DIRECT, SocialPlatform.WEB -> resolveGenericPage(resolvedUrl, platform)
+            // 2. Follow short-link redirects only when URL is a shortener, share link, or generic WEB URL
+            val resolvedUrl = if (needsRedirectResolution(extracted, initialPlatform)) {
+                resolveRedirectsViaGet(extracted)
+            } else {
+                extracted
+            }
+            val platform = detectPlatform(resolvedUrl).let {
+                if (it == SocialPlatform.WEB && initialPlatform != SocialPlatform.WEB) initialPlatform else it
+            }
+
+            if (resolvedUrl != extracted && shouldProbeDirectMedia(resolvedUrl, platform)) {
+                directMediaProbe(resolvedUrl, platform)?.let { return@withTimeoutOrNull it }
+            }
+
+            when (platform) {
+                SocialPlatform.TIKTOK -> resolveTikTok(resolvedUrl = resolvedUrl, originalUrl = extracted)
+                SocialPlatform.INSTAGRAM -> resolveInstagram(resolvedUrl = resolvedUrl, originalUrl = extracted)
+                SocialPlatform.FACEBOOK -> resolveFacebook(resolvedUrl = resolvedUrl, originalUrl = extracted)
+                SocialPlatform.YOUTUBE -> youTubeResolver.resolve(resolvedUrl)
+                SocialPlatform.DIRECT, SocialPlatform.WEB -> resolveGenericPage(resolvedUrl, platform)
+            }
+        } ?: ResolveResult.NeedsBrowser(
+            url = extracted,
+            platform = initialPlatform,
+            reason = "Link analysis timed out on this connection. Open in Smart Browser to play and save faster."
+        )
+
+        if (outcome is ResolveResult.Success) {
+            resolveCache[extracted] = CachedResolve(outcome, System.currentTimeMillis())
         }
+        outcome
+    }
+
+    private fun shouldProbeDirectMedia(url: String, platform: SocialPlatform): Boolean {
+        if (platform == SocialPlatform.DIRECT || platform == SocialPlatform.WEB) return true
+        val path = runCatching { URI(url).path.orEmpty() }.getOrDefault("")
+        val ext = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext in DIRECT_MEDIA_EXTENSIONS
     }
 
     private fun directMediaProbe(url: String, platform: SocialPlatform): ResolveResult.Success? {
@@ -138,7 +188,7 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveTikTok(resolvedUrl: String, originalUrl: String): ResolveResult {
+    private suspend fun resolveTikTok(resolvedUrl: String, originalUrl: String): ResolveResult = supervisorScope {
         // Build clean, deduplicated candidate URLs (canonical first if video ID is known, short URL fallback)
         var videoId = extractTikTokVideoId(resolvedUrl) ?: extractTikTokVideoId(originalUrl)
         val cleanResolved = if (videoId != null && resolvedUrl.contains("/video/", ignoreCase = true)) {
@@ -155,72 +205,99 @@ class MediaUrlResolver(
             }
         }.distinct()
 
-        // 1. Primary: TikWM public API (respects 1 req/sec rate limit with backoff + hd=0 fallback)
-        for (candidate in candidatesToQuery.take(2)) {
-            when (val res = resolveTikTokViaTikWm(candidate)) {
-                is TikWmOutcome.Success -> return res.result
-                TikWmOutcome.RateLimited -> {
-                    runCatching { Thread.sleep(1_150L) }
-                    val retry = resolveTikTokViaTikWmGet(candidate, hd = false)
-                    if (retry is TikWmOutcome.Success) return retry.result
-                    break // Don't keep hammering rate-limited endpoint
-                }
-                TikWmOutcome.Failed -> {
-                    // Try hd=0 once for this URL if different from retry
-                }
-            }
+        // Wave 1: Query TikWM, LoveTik, and (when ID known) AwemeFeed IN PARALLEL so whichever responds first wins immediately!
+        val primaryCandidate = candidatesToQuery.first()
+        resolveTikTokParallelWave(primaryCandidate, videoId, cleanResolved)?.let { return@supervisorScope it }
+
+        // Wave 2: If initial candidate failed and we have an alternate URL, race TikWM + LoveTik on it
+        val altCandidate = candidatesToQuery.getOrNull(1)
+        if (altCandidate != null) {
+            resolveTikTokParallelWave(altCandidate, null, cleanResolved)?.let { return@supervisorScope it }
         }
 
-        // 2. Secondary public API fallback: LoveTik (handles videos & slideshows when TikWM rejects/rate-limits)
-        for (candidate in candidatesToQuery.take(2)) {
-            resolveTikTokViaLoveTik(candidate)?.let { return it }
-        }
-
-        // 3. Direct TikTok mobile feed API across multiple regional hosts when video ID is known
-        if (videoId != null) {
-            resolveTikTokViaAwemeFeed(videoId, cleanResolved)?.let { return it }
-        }
-
-        // 4. Fallback: TikTok embed v2 & web page (DESKTOP_UA + MOBILE_UA, cookies, canonical/meta-refresh, Universal Data & SIGI_STATE)
+        // Wave 3: Fast HTML fallback (embed + resolved page in parallel) for canonical ID discovery or inline data
         val htmlTargets = buildList {
-            if (videoId != null) add("https://www.tiktok.com/embed/v2/$videoId")
-            add(cleanResolved)
-            if (originalUrl != cleanResolved) add(originalUrl)
-        }.distinct()
+            if (videoId != null) add("https://www.tiktok.com/embed/v2/$videoId" to DESKTOP_UA)
+            add(cleanResolved to MOBILE_UA)
+            add(cleanResolved to DESKTOP_UA)
+            if (originalUrl != cleanResolved) add(originalUrl to MOBILE_UA)
+        }.distinct().take(3)
 
-        for (target in htmlTargets) {
-            val cookies = cookieProvider(target)
-            for (ua in listOf(DESKTOP_UA, MOBILE_UA)) {
-                val res = fetchTextWithMeta(
+        val htmlResults = htmlTargets.map { (target, ua) ->
+            async {
+                val cookies = cookieProvider(target)
+                fetchTextWithMeta(
                     url = target,
                     userAgent = ua,
                     referer = "https://www.tiktok.com/",
+                    timeoutMs = FAST_HTTP_TIMEOUT_MS,
                     initialCookies = cookies
-                ) ?: continue
-                val html = res.body
-                if (html.isBlank()) continue
-
-                // If a vt.tiktok.com short link returned 200 HTML instead of HTTP 302, extract canonical/meta-refresh video URL & retry APIs once!
-                if (videoId == null) {
-                    val discoveredUrl = extractTikTokCanonicalFromHtml(html)
-                    val discoveredId = discoveredUrl?.let(::extractTikTokVideoId) ?: extractTikTokVideoIdFromHtml(html)
-                    if (discoveredId != null) {
-                        videoId = discoveredId
-                        val canonicalUrl = discoveredUrl ?: "https://www.tiktok.com/video/$discoveredId"
-                        resolveTikTokViaLoveTik(canonicalUrl)?.let { return it }
-                        resolveTikTokViaAwemeFeed(discoveredId, canonicalUrl)?.let { return it }
-                    }
-                }
-
-                parseTikTokHtml(html, ua, res.cookies, cleanResolved)?.let { return it }
+                )?.let { ua to it }
             }
+        }.awaitAll().filterNotNull()
+
+        for ((ua, res) in htmlResults) {
+            val html = res.body
+            if (html.isBlank()) continue
+            if (videoId == null) {
+                val discoveredUrl = extractTikTokCanonicalFromHtml(html)
+                val discoveredId = discoveredUrl?.let(::extractTikTokVideoId) ?: extractTikTokVideoIdFromHtml(html)
+                if (discoveredId != null) {
+                    videoId = discoveredId
+                    val canonicalUrl = discoveredUrl ?: "https://www.tiktok.com/video/$discoveredId"
+                    resolveTikTokParallelWave(canonicalUrl, discoveredId, canonicalUrl)?.let { return@supervisorScope it }
+                }
+            }
+            parseTikTokHtml(html, ua, res.cookies, cleanResolved)?.let { return@supervisorScope it }
         }
 
-        return ResolveResult.NeedsBrowser(
+        ResolveResult.NeedsBrowser(
             url = resolvedUrl,
             platform = SocialPlatform.TIKTOK,
             reason = "TikTok blocked automatic extraction for this link. Open it in Smart Browser to play and capture the video directly."
         )
+    }
+
+    private suspend fun resolveTikTokParallelWave(
+        candidateUrl: String,
+        videoId: String?,
+        pageUrl: String
+    ): ResolveResult.Success? = supervisorScope {
+        val tasks: List<suspend () -> ResolveResult.Success?> = buildList {
+            add {
+                when (val res = resolveTikTokViaTikWm(candidateUrl)) {
+                    is TikWmOutcome.Success -> res.result
+                    TikWmOutcome.RateLimited -> {
+                        kotlinx.coroutines.delay(1_150L)
+                        (resolveTikTokViaTikWmGet(candidateUrl, hd = false) as? TikWmOutcome.Success)?.result
+                    }
+                    TikWmOutcome.Failed -> null
+                }
+            }
+            add { resolveTikTokViaLoveTik(candidateUrl) }
+            if (videoId != null) {
+                add { resolveTikTokViaAwemeFeed(videoId, pageUrl) }
+            }
+        }
+        val channel = Channel<ResolveResult.Success?>(tasks.size)
+        val jobs = tasks.map { block ->
+            launch {
+                val res = runCatching { block() }.getOrNull()
+                channel.trySend(res)
+            }
+        }
+        try {
+            repeat(tasks.size) {
+                val res = channel.receive()
+                if (res != null && res.items.isNotEmpty()) {
+                    return@supervisorScope res
+                }
+            }
+            null
+        } finally {
+            jobs.forEach { it.cancel() }
+            channel.close()
+        }
     }
 
     private fun parseTikTokHtml(
@@ -287,124 +364,123 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveTikTokViaAwemeFeed(videoId: String, pageUrl: String): ResolveResult.Success? {
+    private suspend fun resolveTikTokViaAwemeFeed(videoId: String, pageUrl: String): ResolveResult.Success? = coroutineScope {
         val hosts = listOf(
             "https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId",
             "https://api22-normal-c-useast2a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId",
             "https://api16-normal-c-useast2a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId"
         )
         val appUa = "com.zhiliaoapp.musically/2023501030 (Linux; U; Android 14; en_US; Pixel 8; Build/UQ1A.240205.002)"
-        for (apiUrl in hosts) {
-            val parsed = runCatching {
-                val jsonText = fetchTextWithMeta(
-                    url = apiUrl,
-                    userAgent = appUa,
-                    acceptLanguage = "en-US,en;q=0.9",
-                    timeoutMs = 10_000,
-                    extraHeaders = mapOf("Accept" to "application/json")
-                )?.body ?: return@runCatching null
-                val root = JSONObject(jsonText)
-                val list = root.optJSONArray("aweme_list") ?: return@runCatching null
-                if (list.length() == 0) return@runCatching null
-                val aweme = (0 until list.length())
-                    .mapNotNull { list.optJSONObject(it) }
-                    .firstOrNull { it.optString("aweme_id") == videoId }
-                    ?: list.optJSONObject(0)
-                    ?: return@runCatching null
-                val title = aweme.optString("desc").ifBlank { "TikTok Video" }.take(100)
-                val author = aweme.optJSONObject("author")?.optString("nickname").orEmpty()
-                val videoObj = aweme.optJSONObject("video")
-                val cover = videoObj?.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0).orEmpty()
-                val headers = mapOf("User-Agent" to appUa, "Referer" to "https://www.tiktok.com/")
+        val results = hosts.map { apiUrl ->
+            async {
+                runCatching {
+                    val jsonText = fetchTextWithMeta(
+                        url = apiUrl,
+                        userAgent = appUa,
+                        acceptLanguage = "en-US,en;q=0.9",
+                        timeoutMs = FAST_HTTP_TIMEOUT_MS,
+                        extraHeaders = mapOf("Accept" to "application/json")
+                    )?.body ?: return@runCatching null
+                    val root = JSONObject(jsonText)
+                    val list = root.optJSONArray("aweme_list") ?: return@runCatching null
+                    if (list.length() == 0) return@runCatching null
+                    val aweme = (0 until list.length())
+                        .mapNotNull { list.optJSONObject(it) }
+                        .firstOrNull { it.optString("aweme_id") == videoId }
+                        ?: list.optJSONObject(0)
+                        ?: return@runCatching null
+                    val title = aweme.optString("desc").ifBlank { "TikTok Video" }.take(100)
+                    val author = aweme.optJSONObject("author")?.optString("nickname").orEmpty()
+                    val videoObj = aweme.optJSONObject("video")
+                    val cover = videoObj?.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                    val headers = mapOf("User-Agent" to appUa, "Referer" to "https://www.tiktok.com/")
 
-                val items = mutableListOf<DownloadableMedia>()
+                    val items = mutableListOf<DownloadableMedia>()
 
-                // Photo slideshow support (image_post_info)
-                val imgArray = aweme.optJSONObject("image_post_info")?.optJSONArray("images")
-                if (imgArray != null && imgArray.length() > 0) {
-                    for (i in 0 until imgArray.length()) {
-                        val imgUrl = imgArray.optJSONObject(i)
-                            ?.optJSONObject("display_image")
-                            ?.optJSONArray("url_list")
-                            ?.optString(0)
-                            ?.trim()
-                            .orEmpty()
-                        if (isSafePublicTarget(imgUrl)) {
-                            items.add(
-                                DownloadableMedia(
-                                    id = shortHash(imgUrl),
-                                    title = "${title}_photo_${i + 1}",
-                                    mediaUrl = imgUrl,
-                                    thumbnailUrl = imgUrl,
-                                    mimeType = "image/jpeg",
-                                    qualityLabel = "Photo ${i + 1} of ${imgArray.length()}",
-                                    formatLabel = "PHOTO",
-                                    kind = MediaKind.PHOTO,
-                                    headers = headers,
-                                    platform = SocialPlatform.TIKTOK,
-                                    pageUrl = pageUrl
+                    val imgArray = aweme.optJSONObject("image_post_info")?.optJSONArray("images")
+                    if (imgArray != null && imgArray.length() > 0) {
+                        for (i in 0 until imgArray.length()) {
+                            val imgUrl = imgArray.optJSONObject(i)
+                                ?.optJSONObject("display_image")
+                                ?.optJSONArray("url_list")
+                                ?.optString(0)
+                                ?.trim()
+                                .orEmpty()
+                            if (isSafePublicTarget(imgUrl)) {
+                                items.add(
+                                    DownloadableMedia(
+                                        id = shortHash(imgUrl),
+                                        title = "${title}_photo_${i + 1}",
+                                        mediaUrl = imgUrl,
+                                        thumbnailUrl = imgUrl,
+                                        mimeType = "image/jpeg",
+                                        qualityLabel = "Photo ${i + 1} of ${imgArray.length()}",
+                                        formatLabel = "PHOTO",
+                                        kind = MediaKind.PHOTO,
+                                        headers = headers,
+                                        platform = SocialPlatform.TIKTOK,
+                                        pageUrl = pageUrl
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
-                }
 
-                // Video streams: play_addr -> download_addr
-                val videoUrlCandidates = linkedSetOf<String>()
-                videoObj?.optJSONObject("play_addr")?.optJSONArray("url_list")?.let { arr ->
-                    for (i in 0 until arr.length()) arr.optString(i).trim().takeIf(::isSafePublicTarget)?.let(videoUrlCandidates::add)
-                }
-                videoObj?.optJSONObject("download_addr")?.optJSONArray("url_list")?.let { arr ->
-                    for (i in 0 until arr.length()) arr.optString(i).trim().takeIf(::isSafePublicTarget)?.let(videoUrlCandidates::add)
-                }
-                videoUrlCandidates.firstOrNull()?.let { u ->
-                    items.add(
-                        DownloadableMedia(
-                            id = shortHash(u),
-                            title = title,
-                            mediaUrl = u,
-                            thumbnailUrl = cover,
-                            mimeType = "video/mp4",
-                            qualityLabel = "HD No Watermark",
-                            formatLabel = "MP4",
-                            kind = MediaKind.VIDEO,
-                            headers = headers,
-                            platform = SocialPlatform.TIKTOK,
-                            pageUrl = pageUrl
+                    val videoUrlCandidates = linkedSetOf<String>()
+                    videoObj?.optJSONObject("play_addr")?.optJSONArray("url_list")?.let { arr ->
+                        for (i in 0 until arr.length()) arr.optString(i).trim().takeIf(::isSafePublicTarget)?.let(videoUrlCandidates::add)
+                    }
+                    videoObj?.optJSONObject("download_addr")?.optJSONArray("url_list")?.let { arr ->
+                        for (i in 0 until arr.length()) arr.optString(i).trim().takeIf(::isSafePublicTarget)?.let(videoUrlCandidates::add)
+                    }
+                    videoUrlCandidates.firstOrNull()?.let { u ->
+                        items.add(
+                            DownloadableMedia(
+                                id = shortHash(u),
+                                title = title,
+                                mediaUrl = u,
+                                thumbnailUrl = cover,
+                                mimeType = "video/mp4",
+                                qualityLabel = "HD No Watermark",
+                                formatLabel = "MP4",
+                                kind = MediaKind.VIDEO,
+                                headers = headers,
+                                platform = SocialPlatform.TIKTOK,
+                                pageUrl = pageUrl
+                            )
                         )
-                    )
-                }
+                    }
 
-                val musicUrl = aweme.optJSONObject("music")?.optJSONObject("play_url")?.optJSONArray("url_list")?.optString(0).orEmpty()
-                if (isSafePublicTarget(musicUrl)) {
-                    items.add(
-                        DownloadableMedia(
-                            id = shortHash(musicUrl),
-                            title = "${title}_audio",
-                            mediaUrl = musicUrl,
-                            thumbnailUrl = cover,
-                            mimeType = "audio/mpeg",
-                            qualityLabel = "Original Audio",
-                            formatLabel = "MP3",
-                            kind = MediaKind.AUDIO,
-                            headers = headers,
-                            platform = SocialPlatform.TIKTOK,
-                            pageUrl = pageUrl
+                    val musicUrl = aweme.optJSONObject("music")?.optJSONObject("play_url")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                    if (isSafePublicTarget(musicUrl)) {
+                        items.add(
+                            DownloadableMedia(
+                                id = shortHash(musicUrl),
+                                title = "${title}_audio",
+                                mediaUrl = musicUrl,
+                                thumbnailUrl = cover,
+                                mimeType = "audio/mpeg",
+                                qualityLabel = "Original Audio",
+                                formatLabel = "MP3",
+                                kind = MediaKind.AUDIO,
+                                headers = headers,
+                                platform = SocialPlatform.TIKTOK,
+                                pageUrl = pageUrl
+                            )
                         )
+                    }
+                    if (items.isEmpty()) null else ResolveResult.Success(
+                        pageTitle = title,
+                        author = author,
+                        thumbnailUrl = cover,
+                        platform = SocialPlatform.TIKTOK,
+                        pageUrl = pageUrl,
+                        items = items
                     )
-                }
-                if (items.isEmpty()) null else ResolveResult.Success(
-                    pageTitle = title,
-                    author = author,
-                    thumbnailUrl = cover,
-                    platform = SocialPlatform.TIKTOK,
-                    pageUrl = pageUrl,
-                    items = items
-                )
-            }.getOrNull()
-            if (parsed != null) return parsed
-        }
-        return null
+                }.getOrNull()
+            }
+        }.awaitAll()
+        results.firstOrNull { it != null && it.items.isNotEmpty() }
     }
 
     private sealed class TikWmOutcome {
@@ -413,10 +489,11 @@ class MediaUrlResolver(
         data object Failed : TikWmOutcome()
     }
 
-    private fun resolveTikTokViaTikWm(url: String): TikWmOutcome {
-        val postOutcome = resolveTikTokViaTikWmPost(url, hd = true)
-        if (postOutcome !is TikWmOutcome.Failed) return postOutcome
-        return resolveTikTokViaTikWmGet(url, hd = false)
+    private suspend fun resolveTikTokViaTikWm(url: String): TikWmOutcome = coroutineScope {
+        val postJob = async { resolveTikTokViaTikWmPost(url, hd = true) }
+        val postOutcome = postJob.await()
+        if (postOutcome !is TikWmOutcome.Failed) return@coroutineScope postOutcome
+        resolveTikTokViaTikWmGet(url, hd = false)
     }
 
     private fun resolveTikTokViaTikWmGet(url: String, hd: Boolean = true): TikWmOutcome {
@@ -428,7 +505,7 @@ class MediaUrlResolver(
                 url = apiUrl,
                 userAgent = DESKTOP_UA,
                 referer = "https://www.tikwm.com/",
-                timeoutMs = 12_000
+                timeoutMs = FAST_HTTP_TIMEOUT_MS
             )?.body ?: return TikWmOutcome.Failed
             classifyTikWmResponse(jsonText, url)
         }.getOrDefault(TikWmOutcome.Failed)
@@ -442,7 +519,8 @@ class MediaUrlResolver(
                 url = "https://www.tikwm.com/api/",
                 formBody = "url=$encoded&hd=$hdParam",
                 userAgent = DESKTOP_UA,
-                referer = "https://www.tikwm.com/"
+                referer = "https://www.tikwm.com/",
+                timeoutMs = FAST_HTTP_TIMEOUT_MS
             ) ?: return TikWmOutcome.Failed
             classifyTikWmResponse(jsonText, url)
         }.getOrDefault(TikWmOutcome.Failed)
@@ -467,7 +545,7 @@ class MediaUrlResolver(
                 formBody = "query=$encoded",
                 userAgent = DESKTOP_UA,
                 referer = "https://lovetik.com/",
-                timeoutMs = 12_000,
+                timeoutMs = FAST_HTTP_TIMEOUT_MS,
                 extraHeaders = mapOf("Origin" to "https://lovetik.com", "X-Requested-With" to "XMLHttpRequest")
             ) ?: return null
             parseLoveTikResponse(jsonText, url, ::isSafePublicTarget)
@@ -604,7 +682,7 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveInstagram(resolvedUrl: String, originalUrl: String): ResolveResult {
+    private suspend fun resolveInstagram(resolvedUrl: String, originalUrl: String): ResolveResult = coroutineScope {
         val shortcode = extractInstagramShortcode(resolvedUrl) ?: extractInstagramShortcode(originalUrl)
         val isLikelyVideoUrl = resolvedUrl.contains("/reel/", ignoreCase = true) ||
             resolvedUrl.contains("/reels/", ignoreCase = true) ||
@@ -618,7 +696,6 @@ class MediaUrlResolver(
             if (shortcode != null) {
                 add("https://www.instagram.com/reel/$shortcode/embed/" to false)
                 add("https://www.instagram.com/p/$shortcode/embed/captioned/" to false)
-                add("https://www.instagram.com/p/$shortcode/embed/" to false)
             }
             add(resolvedUrl to false)
             if (originalUrl != resolvedUrl) add(originalUrl to false)
@@ -722,22 +799,51 @@ class MediaUrlResolver(
                 .forEach { foundPhotos.add(it) }
         }
 
-        for ((target, isApiEndpoint) in urlsToTry) {
-            val res = fetchTextWithMeta(
-                url = target,
-                userAgent = DESKTOP_UA,
-                referer = "https://www.instagram.com/",
-                acceptLanguage = "en-US,en;q=0.9",
-                extraHeaders = if (isApiEndpoint) igApiHeaders else emptyMap(),
-                initialCookies = capturedCookies
-            ) ?: continue
+        // Batch 1: Fetch primary embed endpoints in parallel for fast response
+        val fastBatch = urlsToTry.take(2)
+        val fastResponses = fastBatch.map { (target, isApiEndpoint) ->
+            async {
+                fetchTextWithMeta(
+                    url = target,
+                    userAgent = DESKTOP_UA,
+                    referer = "https://www.instagram.com/",
+                    acceptLanguage = "en-US,en;q=0.9",
+                    timeoutMs = FAST_HTTP_TIMEOUT_MS,
+                    extraHeaders = if (isApiEndpoint) igApiHeaders else emptyMap(),
+                    initialCookies = capturedCookies
+                )
+            }
+        }.awaitAll().filterNotNull()
+
+        fastResponses.forEach { res ->
             if (res.cookies.isNotBlank()) {
                 capturedCookies = mergeCookies(capturedCookies, res.cookies)
                 val c = extractCookieValue(capturedCookies, "csrftoken")
                 if (c.isNotBlank()) csrfToken = c
             }
             scanInstagramPayload(res.body)
-            if (foundVideos.isNotEmpty()) break
+        }
+
+        // Batch 2: Remaining URLs only if no video yet
+        if (foundVideos.isEmpty()) {
+            for ((target, isApiEndpoint) in urlsToTry.drop(2)) {
+                val res = fetchTextWithMeta(
+                    url = target,
+                    userAgent = DESKTOP_UA,
+                    referer = "https://www.instagram.com/",
+                    acceptLanguage = "en-US,en;q=0.9",
+                    timeoutMs = FAST_HTTP_TIMEOUT_MS,
+                    extraHeaders = if (isApiEndpoint) igApiHeaders else emptyMap(),
+                    initialCookies = capturedCookies
+                ) ?: continue
+                if (res.cookies.isNotBlank()) {
+                    capturedCookies = mergeCookies(capturedCookies, res.cookies)
+                    val c = extractCookieValue(capturedCookies, "csrftoken")
+                    if (c.isNotBlank()) csrfToken = c
+                }
+                scanInstagramPayload(res.body)
+                if (foundVideos.isNotEmpty()) break
+            }
         }
 
         // Modern Polaris GraphQL POST fallback using captured csrftoken + lsd
@@ -759,17 +865,20 @@ class MediaUrlResolver(
                 if (lsdToken.isNotBlank()) put("X-FB-LSD", lsdToken)
                 if (capturedCookies.isNotBlank()) put("Cookie", capturedCookies)
             }
-            for (endpoint in listOf("https://www.instagram.com/graphql/query", "https://www.instagram.com/api/graphql")) {
-                val gqlBody = postForm(
-                    url = endpoint,
-                    formBody = formBody,
-                    userAgent = DESKTOP_UA,
-                    referer = "https://www.instagram.com/p/$shortcode/",
-                    extraHeaders = gqlHeaders
-                ) ?: continue
-                scanInstagramPayload(gqlBody)
-                if (foundVideos.isNotEmpty()) break
-            }
+            val gqlResponses = listOf("https://www.instagram.com/graphql/query", "https://www.instagram.com/api/graphql")
+                .map { endpoint ->
+                    async {
+                        postForm(
+                            url = endpoint,
+                            formBody = formBody,
+                            userAgent = DESKTOP_UA,
+                            referer = "https://www.instagram.com/p/$shortcode/",
+                            timeoutMs = FAST_HTTP_TIMEOUT_MS,
+                            extraHeaders = gqlHeaders
+                        )
+                    }
+                }.awaitAll().filterNotNull()
+            gqlResponses.forEach { scanInstagramPayload(it) }
         }
 
         // Media ID v1 info fallback when media_id was discovered
@@ -778,6 +887,7 @@ class MediaUrlResolver(
                 url = "https://i.instagram.com/api/v1/media/$mediaId/info/",
                 userAgent = "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; Google; Pixel 7; panther; qcom; en_US; 458229237)",
                 referer = "https://www.instagram.com/",
+                timeoutMs = FAST_HTTP_TIMEOUT_MS,
                 extraHeaders = mapOf("X-IG-App-ID" to "936619743392459"),
                 initialCookies = capturedCookies
             )
@@ -811,7 +921,7 @@ class MediaUrlResolver(
 
         // Never treat a Reel/Video cover thumbnail as the post result when no video URL was found!
         if (items.isEmpty() && detectedVideoFlag) {
-            return ResolveResult.NeedsBrowser(
+            return@coroutineScope ResolveResult.NeedsBrowser(
                 url = resolvedUrl,
                 platform = SocialPlatform.INSTAGRAM,
                 title = title,
@@ -867,7 +977,7 @@ class MediaUrlResolver(
         }
 
         if (items.isNotEmpty()) {
-            return ResolveResult.Success(
+            return@coroutineScope ResolveResult.Success(
                 pageTitle = title.take(100),
                 thumbnailUrl = thumb.ifBlank { items.first().thumbnailUrl },
                 platform = SocialPlatform.INSTAGRAM,
@@ -876,7 +986,7 @@ class MediaUrlResolver(
             )
         }
 
-        return ResolveResult.NeedsBrowser(
+        ResolveResult.NeedsBrowser(
             url = resolvedUrl,
             platform = SocialPlatform.INSTAGRAM,
             title = title,
@@ -885,7 +995,7 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveFacebook(resolvedUrl: String, originalUrl: String): ResolveResult {
+    private suspend fun resolveFacebook(resolvedUrl: String, originalUrl: String): ResolveResult = coroutineScope {
         val normalized = resolvedUrl
             .replace("://m.facebook.com/", "://www.facebook.com/")
             .replace("://mbasic.facebook.com/", "://www.facebook.com/")
@@ -895,24 +1005,19 @@ class MediaUrlResolver(
             "https://www.facebook.com/plugins/video.php?href=$encodedHref&show_text=false"
         } else null
 
-        val targets = buildList {
+        val primaryTargets = buildList {
             if (embedUrl != null) add(embedUrl to DESKTOP_UA)
             add(normalized to DESKTOP_UA)
+        }.distinctBy { it.first }
+        val fallbackTargets = buildList {
             add(mbasic to MOBILE_UA)
             if (originalUrl != normalized) add(originalUrl to DESKTOP_UA)
         }.distinctBy { it.first }
 
         val fbInitialCookies = cookieProvider("https://www.facebook.com/")
-        for ((target, ua) in targets) {
-            val res = fetchTextWithMeta(
-                url = target,
-                userAgent = ua,
-                referer = "https://www.facebook.com/",
-                acceptLanguage = "en-US,en;q=0.9",
-                initialCookies = fbInitialCookies
-            ) ?: continue
-            val html = res.body
 
+        fun extractFacebookResult(res: HttpTextResult, ua: String): ResolveResult.Success? {
+            val html = res.body
             val title = extractMetaContent(html, "og:title")
                 ?: extractTitleTag(html)
                 ?: "Facebook Video"
@@ -929,7 +1034,6 @@ class MediaUrlResolver(
             extractMetaContent(html, "og:video:secure_url")?.let { sdUrls.add(decodeEscapes(it)) }
             extractMetaContent(html, "og:video")?.let { sdUrls.add(decodeEscapes(it)) }
 
-            // mbasic /video_redirect/?src=... direct MP4 redirects
             extractRegexMatches(html, """/video_redirect/\?src=([^"'&\s]+)""")
                 .mapNotNull { runCatching { URLDecoder.decode(decodeEscapes(it), "UTF-8") }.getOrNull() }
                 .forEach { sdUrls.add(it) }
@@ -976,18 +1080,48 @@ class MediaUrlResolver(
                 )
             }
 
-            if (items.isNotEmpty()) {
-                return ResolveResult.Success(
+            return if (items.isNotEmpty()) {
+                ResolveResult.Success(
                     pageTitle = title.take(100),
                     thumbnailUrl = thumb,
                     platform = SocialPlatform.FACEBOOK,
                     pageUrl = resolvedUrl,
                     items = items
                 )
-            }
+            } else null
         }
 
-        return ResolveResult.NeedsBrowser(
+        // Fetch embed & normalized watch page concurrently first
+        val primaryResults = primaryTargets.map { (target, ua) ->
+            async {
+                fetchTextWithMeta(
+                    url = target,
+                    userAgent = ua,
+                    referer = "https://www.facebook.com/",
+                    acceptLanguage = "en-US,en;q=0.9",
+                    timeoutMs = FAST_HTTP_TIMEOUT_MS,
+                    initialCookies = fbInitialCookies
+                )?.let { extractFacebookResult(it, ua) }
+            }
+        }.awaitAll()
+        primaryResults.firstOrNull { it != null }?.let { return@coroutineScope it }
+
+        // Fallback to mbasic & original URL in parallel
+        val fallbackResults = fallbackTargets.map { (target, ua) ->
+            async {
+                fetchTextWithMeta(
+                    url = target,
+                    userAgent = ua,
+                    referer = "https://www.facebook.com/",
+                    acceptLanguage = "en-US,en;q=0.9",
+                    timeoutMs = FAST_HTTP_TIMEOUT_MS,
+                    initialCookies = fbInitialCookies
+                )?.let { extractFacebookResult(it, ua) }
+            }
+        }.awaitAll()
+        fallbackResults.firstOrNull { it != null }?.let { return@coroutineScope it }
+
+        ResolveResult.NeedsBrowser(
             url = resolvedUrl,
             platform = SocialPlatform.FACEBOOK,
             reason = "Facebook required JavaScript or login for this video. Open it in Smart Browser and tap play so the sniffer captures the real MP4 stream."
@@ -1084,7 +1218,7 @@ class MediaUrlResolver(
         }
     }
 
-    private fun resolveRedirectsViaGet(url: String, maxHops: Int = 7): String {
+    private fun resolveRedirectsViaGet(url: String, maxHops: Int = 5): String {
         var current = url
         repeat(maxHops) {
             if (!isSafePublicTarget(current)) return current
@@ -1092,8 +1226,8 @@ class MediaUrlResolver(
             try {
                 conn.instanceFollowRedirects = false
                 conn.requestMethod = "GET"
-                conn.connectTimeout = 8_000
-                conn.readTimeout = 8_000
+                conn.connectTimeout = 4_500
+                conn.readTimeout = 4_500
                 conn.setRequestProperty("User-Agent", MOBILE_UA)
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
@@ -1138,8 +1272,8 @@ class MediaUrlResolver(
         return try {
             conn.instanceFollowRedirects = true
             conn.requestMethod = "HEAD"
-            conn.connectTimeout = 7_000
-            conn.readTimeout = 7_000
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 4_000
             conn.setRequestProperty("User-Agent", DESKTOP_UA)
             val code = conn.responseCode
             if (code in 200..299) {
@@ -1163,7 +1297,7 @@ class MediaUrlResolver(
         userAgent: String,
         referer: String? = null,
         acceptLanguage: String = "en-US,en;q=0.9",
-        timeoutMs: Int = 12_000,
+        timeoutMs: Int = FAST_HTTP_TIMEOUT_MS,
         extraHeaders: Map<String, String> = emptyMap(),
         initialCookies: String = ""
     ): HttpTextResult? {
@@ -1172,7 +1306,7 @@ class MediaUrlResolver(
         if (initialCookies.isNotBlank()) {
             parseCookieStringIntoJar(initialCookies, cookieJar)
         }
-        repeat(7) {
+        repeat(6) {
             if (!isSafePublicTarget(current)) return null
             val conn = runCatching { (URL(current).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
             try {
@@ -1220,7 +1354,7 @@ class MediaUrlResolver(
         formBody: String,
         userAgent: String,
         referer: String? = null,
-        timeoutMs: Int = 12_000,
+        timeoutMs: Int = FAST_HTTP_TIMEOUT_MS,
         extraHeaders: Map<String, String> = emptyMap()
     ): String? {
         if (!isSafePublicTarget(url)) return null
@@ -1252,7 +1386,7 @@ class MediaUrlResolver(
         jsonBody: String,
         userAgent: String,
         extraHeaders: Map<String, String> = emptyMap(),
-        timeoutMs: Int = 12_000
+        timeoutMs: Int = FAST_HTTP_TIMEOUT_MS
     ): String? {
         if (!isSafePublicTarget(url)) return null
         val conn = runCatching { (URL(url).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
@@ -1320,8 +1454,8 @@ class MediaUrlResolver(
             try {
                 conn.instanceFollowRedirects = false
                 conn.requestMethod = "GET"
-                conn.connectTimeout = 6_000
-                conn.readTimeout = 6_000
+                conn.connectTimeout = 3_500
+                conn.readTimeout = 4_000
                 conn.setRequestProperty("User-Agent", headers["User-Agent"] ?: DESKTOP_UA)
                 conn.setRequestProperty("Accept", "*/*")
                 conn.setRequestProperty("Accept-Encoding", "identity")
@@ -1365,6 +1499,32 @@ class MediaUrlResolver(
     }
 
     companion object {
+        internal const val FAST_HTTP_TIMEOUT_MS = 6_000
+        private const val GLOBAL_RESOLVE_TIMEOUT_MS = 22_000L
+        private const val RESOLVE_CACHE_TTL_MS = 90_000L
+        private val DIRECT_MEDIA_EXTENSIONS = setOf(
+            "mp4", "mkv", "webm", "mov", "m4v", "avi", "3gp",
+            "mp3", "m4a", "aac", "ogg", "wav", "flac",
+            "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif"
+        )
+
+        internal fun needsRedirectResolution(url: String, platform: SocialPlatform): Boolean {
+            if (platform == SocialPlatform.WEB) return true
+            if (platform == SocialPlatform.DIRECT) return false
+            val lower = url.lowercase(Locale.ROOT)
+            return when (platform) {
+                SocialPlatform.TIKTOK -> extractTikTokVideoId(url) == null ||
+                    lower.contains("vt.tiktok.com") || lower.contains("vm.tiktok.com") || lower.contains("/t/")
+                SocialPlatform.YOUTUBE -> YouTubeInnerTubeResolver.extractVideoId(url) == null ||
+                    lower.contains("youtu.be/")
+                SocialPlatform.INSTAGRAM -> lower.contains("/share/") || lower.contains("instagr.am") ||
+                    extractInstagramShortcode(url) == null
+                SocialPlatform.FACEBOOK -> lower.contains("fb.watch") || lower.contains("fb.com") ||
+                    lower.contains("/share/") || lower.contains("l.facebook.com")
+                SocialPlatform.DIRECT, SocialPlatform.WEB -> false
+            }
+        }
+
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         const val MOBILE_UA =

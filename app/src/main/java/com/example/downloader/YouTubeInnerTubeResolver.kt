@@ -1,6 +1,9 @@
 package com.example.downloader
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -19,25 +22,35 @@ internal class YouTubeInnerTubeResolver(
         var author = ""
         var thumb = if (videoId != null) "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" else ""
 
-        // 1. Official public oEmbed metadata
-        runCatching {
-            val encoded = URLEncoder.encode(url, "UTF-8")
-            val oembed = fetchPage(
-                "https://www.youtube.com/oembed?url=$encoded&format=json",
-                MediaUrlResolver.DESKTOP_UA,
-                "https://www.youtube.com/"
-            )?.body
-            if (!oembed.isNullOrBlank()) {
-                val obj = JSONObject(oembed)
+        // 1 & 2. Fetch watch HTML & oEmbed IN PARALLEL instead of waiting sequentially
+        val watchUrl = if (videoId != null) "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1" else url
+        val (oembedBody, watchBody) = coroutineScope {
+            val oembedJob = async {
+                runCatching {
+                    val encoded = URLEncoder.encode(url, "UTF-8")
+                    fetchPage(
+                        "https://www.youtube.com/oembed?url=$encoded&format=json",
+                        MediaUrlResolver.DESKTOP_UA,
+                        "https://www.youtube.com/"
+                    )?.body
+                }.getOrNull()
+            }
+            val watchJob = async {
+                fetchPage(watchUrl, MediaUrlResolver.DESKTOP_UA, "https://www.youtube.com/")?.body.orEmpty()
+            }
+            oembedJob.await() to watchJob.await()
+        }
+
+        if (!oembedBody.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(oembedBody)
                 title = obj.optString("title").ifBlank { title }
                 author = obj.optString("author_name")
                 thumb = obj.optString("thumbnail_url").ifBlank { thumb }
             }
         }
 
-        // 2. Fetch watch HTML (with embed fallback) to discover live INNERTUBE_API_KEY & VISITOR_DATA
-        val watchUrl = if (videoId != null) "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1" else url
-        var html = fetchPage(watchUrl, MediaUrlResolver.DESKTOP_UA, "https://www.youtube.com/")?.body.orEmpty()
+        var html = watchBody
         var apiKey = Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
         var visitorData = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
 
@@ -61,7 +74,7 @@ internal class YouTubeInnerTubeResolver(
         var sawBlocked403 = false
         val isMusicUrl = url.lowercase(Locale.ROOT).contains("music.youtube.com")
 
-        fun evaluateParsedCandidate(parsed: ParsedPlayer) {
+        suspend fun evaluateParsedCandidate(parsed: ParsedPlayer) {
             if (parsed.items.isEmpty()) return
             title = parsed.title
             author = parsed.author
@@ -79,32 +92,41 @@ internal class YouTubeInnerTubeResolver(
                     }.thenByDescending { parseQualityScore(it.qualityLabel) }
                 )
 
-            // Probe top candidates (best muxable/adaptive + best progressive if available) so we never return a 403-blocked client!
+            // Probe top 2 candidates in parallel (best muxable/adaptive + best progressive if available)
             val toProbe = buildList {
                 rankedVideos.firstOrNull()?.let { add(it) }
                 rankedVideos.firstOrNull { it.audioCompanionUrl == null && !it.qualityLabel.contains("No Audio") }
                     ?.let { prog -> if (none { it.mediaUrl == prog.mediaUrl }) add(prog) }
-                rankedVideos.firstOrNull { it.mediaUrl !in map { m -> m.mediaUrl } && parseQualityScore(it.qualityLabel) in 360..720 }
-                    ?.let { add(it) }
-            }.take(3)
+            }.take(2)
 
             var anyClientVideoVerified = false
             val verifiedUrls = hashSetOf<String>()
             val blockedUrls = hashSetOf<String>()
 
-            for (candidate in toProbe) {
-                val videoCode = probeUrl(candidate.mediaUrl, candidate.headers)
+            val probeResults = coroutineScope {
+                toProbe.map { candidate ->
+                    async {
+                        val videoCode = probeUrl(candidate.mediaUrl, candidate.headers)
+                        val audioCode = if (videoCode in 200..299 && candidate.audioCompanionUrl != null) {
+                            probeUrl(candidate.audioCompanionUrl, candidate.headers)
+                        } else {
+                            200
+                        }
+                        Triple(candidate, videoCode, audioCode)
+                    }
+                }.awaitAll()
+            }
+
+            for ((candidate, videoCode, audioCode) in probeResults) {
                 if (videoCode in 200..299) {
                     val companionUrl = candidate.audioCompanionUrl
                     if (companionUrl != null) {
-                        val audioCode = probeUrl(companionUrl, candidate.headers)
                         if (audioCode in 200..299) {
                             verifiedItems.putIfAbsent(candidate.mediaUrl + "|" + companionUrl, candidate)
                             verifiedUrls.add(candidate.mediaUrl)
                             anyClientVideoVerified = true
                         } else if (audioCode == 403 || audioCode == 401 || audioCode == 410) {
                             sawBlocked403 = true
-                            // Still keep video-only as lower-priority fallback only if we didn't find a better audio pair
                             unverifiedItems.putIfAbsent(candidate.mediaUrl + "|" + companionUrl, candidate)
                         } else {
                             verifiedItems.putIfAbsent(candidate.mediaUrl + "|" + companionUrl, candidate)
@@ -120,7 +142,6 @@ internal class YouTubeInnerTubeResolver(
                     sawBlocked403 = true
                     blockedUrls.add(candidate.mediaUrl)
                 } else {
-                    // Transient/timeout (-1): keep only as unverified fallback
                     unverifiedItems.putIfAbsent(candidate.mediaUrl + "|" + candidate.audioCompanionUrl.orEmpty(), candidate)
                 }
             }
@@ -150,7 +171,7 @@ internal class YouTubeInnerTubeResolver(
             }
         }
 
-        // 3. Try InnerTube /youtubei/v1/player across multiple official client profiles
+        // 3. Try InnerTube /youtubei/v1/player across curated high-yield client profiles
         //    Order prioritizes clients most likely to yield non-403 direct googlevideo.com URLs.
         if (videoId != null && !apiKey.isNullOrBlank()) {
             val clients = listOf(
@@ -163,26 +184,10 @@ internal class YouTubeInnerTubeResolver(
                     includeOriginReferer = false
                 ),
                 ClientProfile(
-                    name = "ANDROID_VR",
-                    clientIdHeader = "28",
-                    version = "1.60.19",
-                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                    extraClientFields = mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "osName" to "Android", "osVersion" to "12L", "androidSdkVersion" to 32),
-                    includeOriginReferer = false
-                ),
-                ClientProfile(
                     name = "ANDROID",
                     clientIdHeader = "3",
                     version = "20.10.38",
                     userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-                    extraClientFields = mapOf("androidSdkVersion" to 34, "osName" to "Android", "osVersion" to "14"),
-                    includeOriginReferer = false
-                ),
-                ClientProfile(
-                    name = "ANDROID_CREATOR",
-                    clientIdHeader = "14",
-                    version = "23.47.101",
-                    userAgent = "com.google.android.apps.youtube.creator/23.47.101 (Linux; U; Android 14) gzip",
                     extraClientFields = mapOf("androidSdkVersion" to 34, "osName" to "Android", "osVersion" to "14"),
                     includeOriginReferer = false
                 ),
@@ -202,15 +207,6 @@ internal class YouTubeInnerTubeResolver(
                     extraClientFields = emptyMap(),
                     includeThirdParty = true,
                     includeOriginReferer = false
-                ),
-                ClientProfile(
-                    name = "WEB_EMBEDDED_PLAYER",
-                    clientIdHeader = "56",
-                    version = "1.20250101.00.00",
-                    userAgent = MediaUrlResolver.DESKTOP_UA,
-                    extraClientFields = emptyMap(),
-                    includeThirdParty = true,
-                    includeOriginReferer = true
                 ),
                 ClientProfile(
                     name = "MWEB",
