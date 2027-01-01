@@ -184,6 +184,15 @@ internal class YouTubeInnerTubeResolver(
                     includeOriginReferer = false
                 ),
                 ClientProfile(
+                    name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                    clientIdHeader = "85",
+                    version = "2.0",
+                    userAgent = MediaUrlResolver.DESKTOP_UA,
+                    extraClientFields = emptyMap(),
+                    includeThirdParty = true,
+                    includeOriginReferer = false
+                ),
+                ClientProfile(
                     name = "ANDROID",
                     clientIdHeader = "3",
                     version = "20.10.38",
@@ -197,15 +206,6 @@ internal class YouTubeInnerTubeResolver(
                     version = "20.10.4",
                     userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
                     extraClientFields = mapOf("deviceMake" to "Apple", "deviceModel" to "iPhone16,2", "osName" to "iPhone", "osVersion" to "18.3.2.22D82"),
-                    includeOriginReferer = false
-                ),
-                ClientProfile(
-                    name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                    clientIdHeader = "85",
-                    version = "2.0",
-                    userAgent = MediaUrlResolver.DESKTOP_UA,
-                    extraClientFields = emptyMap(),
-                    includeThirdParty = true,
                     includeOriginReferer = false
                 ),
                 ClientProfile(

@@ -791,4 +791,212 @@ class MediaDownloaderTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun canResumeWithFreshCandidate_preservesPartialBytesForMatchingItagOnly() {
+        val currentEntity = com.example.data.db.DownloadEntity(
+            id = "yt_partial_1",
+            sourceUrl = "https://rr1.googlevideo.com/videoplayback?itag=18&expire=100&clen=45000000",
+            originalPageUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            platform = "YOUTUBE",
+            fileName = "yt.mp4",
+            mimeType = "video/mp4",
+            formatLabel = "MP4",
+            qualityLabel = "360p Video",
+            isAudioOnly = false,
+            saveLocation = "MOVIES",
+            totalBytes = 45_000_000L,
+            downloadedBytes = 15_728_640L,
+            supportsRangeResume = true,
+            status = "DOWNLOADING",
+            createdAtMs = 1L,
+            updatedAtMs = 1L
+        )
+        val sameItagFreshUrl = com.example.downloader.DownloadableMedia(
+            id = "cand_same",
+            title = "yt",
+            mediaUrl = "https://rr2.googlevideo.com/videoplayback?itag=18&expire=999&clen=45000000",
+            thumbnailUrl = "",
+            mimeType = "video/mp4",
+            qualityLabel = "360p Video",
+            formatLabel = "MP4",
+            kind = MediaKind.VIDEO,
+            sizeBytesEstimate = 45_000_000L,
+            platform = SocialPlatform.YOUTUBE,
+            pageUrl = currentEntity.originalPageUrl
+        )
+        val differentItagCandidate = sameItagFreshUrl.copy(
+            id = "cand_diff",
+            mediaUrl = "https://rr2.googlevideo.com/videoplayback?itag=136&expire=999&clen=80000000",
+            qualityLabel = "720p Video + Audio",
+            sizeBytesEstimate = 80_000_000L
+        )
+
+        assertTrue(
+            com.example.downloader.MediaDownloadEngine.canResumeWithFreshCandidate(
+                currentEntity = currentEntity,
+                candidate = sameItagFreshUrl,
+                partialBytes = 15_728_640L
+            )
+        )
+        assertFalse(
+            com.example.downloader.MediaDownloadEngine.canResumeWithFreshCandidate(
+                currentEntity = currentEntity,
+                candidate = differentItagCandidate,
+                partialBytes = 15_728_640L
+            )
+        )
+        assertFalse(
+            com.example.downloader.MediaDownloadEngine.canResumeWithFreshCandidate(
+                currentEntity = currentEntity,
+                candidate = sameItagFreshUrl,
+                partialBytes = 0L
+            )
+        )
+    }
+
+    @Test
+    fun chunkedYouTubeResume_andMultiSegmentDirectDownload_produceByteExactFiles() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = com.example.data.db.AppDatabase.getInstance(context)
+        val engine = com.example.downloader.MediaDownloadEngine(
+            context = context,
+            dao = db.appDao(),
+            allowPrivateHostsForTesting = true
+        )
+
+        // 1. Test multi-segment 3-worker parallel Range download (2.1 MB > MULTI_SEGMENT_MIN_BYTES)
+        val bigData = ByteArray(2_100_000) { idx -> ((idx * 7 + 13) % 251).toByte() }
+        val rangeRequests = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+
+        server.createContext("/tiktok_fast.mp4") { ex ->
+            val rangeHdr = ex.requestHeaders.getFirst("Range")
+            if (rangeHdr != null && rangeHdr.startsWith("bytes=")) {
+                rangeRequests.incrementAndGet()
+                val parts = rangeHdr.removePrefix("bytes=").split('-')
+                val start = parts[0].toInt()
+                val end = parts.getOrNull(1)?.takeIf { it.isNotBlank() }?.toInt() ?: (bigData.size - 1)
+                val safeEnd = end.coerceAtMost(bigData.size - 1)
+                val slice = bigData.copyOfRange(start, safeEnd + 1)
+                ex.responseHeaders.add("Content-Type", "video/mp4")
+                ex.responseHeaders.add("Accept-Ranges", "bytes")
+                ex.responseHeaders.add("Content-Range", "bytes $start-$safeEnd/${bigData.size}")
+                ex.sendResponseHeaders(206, slice.size.toLong())
+                ex.responseBody.use { it.write(slice) }
+            } else {
+                ex.responseHeaders.add("Content-Type", "video/mp4")
+                ex.responseHeaders.add("Accept-Ranges", "bytes")
+                ex.sendResponseHeaders(200, bigData.size.toLong())
+                ex.responseBody.use { out ->
+                    var pos = 0
+                    while (pos < bigData.size) {
+                        val n = minOf(65_536, bigData.size - pos)
+                        out.write(bigData, pos, n)
+                        pos += n
+                    }
+                }
+            }
+        }
+
+        // Server that advertises Accept-Ranges but rejects Range with 200 OK (tests safe fallback)
+        server.createContext("/tiktok_fallback200.mp4") { ex ->
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.responseHeaders.add("Accept-Ranges", "bytes")
+            ex.sendResponseHeaders(200, bigData.size.toLong())
+            ex.responseBody.use { it.write(bigData) }
+        }
+        server.start()
+
+        try {
+            val fastFile = java.io.File(context.cacheDir, "test_multiseg_fast.mp4")
+            fastFile.delete()
+            val entity = com.example.data.db.DownloadEntity(
+                id = "test_multi_1",
+                sourceUrl = "http://127.0.0.1:$port/tiktok_fast.mp4",
+                originalPageUrl = "https://vt.tiktok.com/demo",
+                platform = "TIKTOK",
+                fileName = "tt.mp4",
+                mimeType = "video/mp4",
+                formatLabel = "MP4",
+                qualityLabel = "HD No Watermark",
+                isAudioOnly = false,
+                saveLocation = "MOVIES",
+                totalBytes = bigData.size.toLong(),
+                downloadedBytes = 0L,
+                supportsRangeResume = false,
+                status = "DOWNLOADING",
+                createdAtMs = 1L,
+                updatedAtMs = 1L
+            )
+            val res = engine.attemptDirectDownload(
+                urlToFetch = entity.sourceUrl,
+                headers = mapOf("User-Agent" to "TestUA"),
+                initialEntity = entity,
+                tempFile = fastFile,
+                tryResume = false
+            )
+            assertEquals("Expected multi-segment download to succeed", "Downloaded", res.javaClass.simpleName)
+            assertEquals(bigData.size.toLong(), fastFile.length())
+            assertTrue("Multi-segment file bytes must match server byte-for-byte", bigData.contentEquals(fastFile.readBytes()))
+            assertTrue("Expected parallel Range workers to execute", rangeRequests.get() >= 2)
+            fastFile.delete()
+
+            val fallbackFile = java.io.File(context.cacheDir, "test_multiseg_fallback.mp4")
+            fallbackFile.delete()
+            val fbEntity = entity.copy(id = "test_multi_2", sourceUrl = "http://127.0.0.1:$port/tiktok_fallback200.mp4")
+            val fbRes = engine.attemptDirectDownload(
+                urlToFetch = fbEntity.sourceUrl,
+                headers = mapOf("User-Agent" to "TestUA"),
+                initialEntity = fbEntity,
+                tempFile = fallbackFile,
+                tryResume = false
+            )
+            assertEquals("Expected fallback when 206 rejected to still complete", "Downloaded", fbRes.javaClass.simpleName)
+            assertTrue("Fallback file bytes must match server byte-for-byte", bigData.contentEquals(fallbackFile.readBytes()))
+            fallbackFile.delete()
+            Unit
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun tikTokMergeHelper_prioritizesDirectCdnOverSlowTikWmProxy() {
+        val proxyItem = com.example.downloader.DownloadableMedia(
+            id = "p1",
+            title = "TT",
+            mediaUrl = "https://www.tikwm.com/video/media/hdplay/123.mp4",
+            thumbnailUrl = "",
+            mimeType = "video/mp4",
+            qualityLabel = "HD No Watermark",
+            formatLabel = "MP4",
+            kind = MediaKind.VIDEO,
+            platform = SocialPlatform.TIKTOK,
+            pageUrl = "https://vt.tiktok.com/abc"
+        )
+        val directCdnItem = proxyItem.copy(
+            id = "d1",
+            mediaUrl = "https://v16-webapp-prime.tiktokcdn.com/video/tos/123.mp4"
+        )
+        val proxyResult = ResolveResult.Success(
+            pageTitle = "TT",
+            platform = SocialPlatform.TIKTOK,
+            pageUrl = "https://vt.tiktok.com/abc",
+            items = listOf(proxyItem)
+        )
+        val directResult = ResolveResult.Success(
+            pageTitle = "TT",
+            platform = SocialPlatform.TIKTOK,
+            pageUrl = "https://vt.tiktok.com/abc",
+            items = listOf(directCdnItem)
+        )
+
+        val merged = MediaUrlResolver.mergeTikTokResultsPreferDirectCdn(proxyResult, directResult)
+        assertEquals(2, merged.items.size)
+        assertEquals(directCdnItem.mediaUrl, merged.items.first().mediaUrl)
+        assertTrue(MediaUrlResolver.isSlowTikTokProxyUrl(proxyItem.mediaUrl))
+        assertFalse(MediaUrlResolver.isSlowTikTokProxyUrl(directCdnItem.mediaUrl))
+    }
 }

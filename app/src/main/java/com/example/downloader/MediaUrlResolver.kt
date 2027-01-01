@@ -287,13 +287,40 @@ class MediaUrlResolver(
             }
         }
         try {
-            repeat(tasks.size) {
-                val res = channel.receive()
+            var bestResult: ResolveResult.Success? = null
+            var graceDeadlineMs = 0L
+            var received = 0
+            while (received < tasks.size) {
+                val res = if (bestResult == null) {
+                    channel.receive()
+                } else {
+                    val remaining = graceDeadlineMs - System.currentTimeMillis()
+                    if (remaining <= 0L) break
+                    var timedOut = true
+                    val next = withTimeoutOrNull(remaining) {
+                        val item = channel.receive()
+                        timedOut = false
+                        item
+                    }
+                    if (timedOut) break
+                    next
+                }
+                received++
                 if (res != null && res.items.isNotEmpty()) {
-                    return@supervisorScope res
+                    if (bestResult == null) {
+                        bestResult = res
+                        graceDeadlineMs = System.currentTimeMillis() + 650L
+                    } else {
+                        bestResult = mergeTikTokResultsPreferDirectCdn(bestResult, res)
+                    }
+                    val topVideo = bestResult.items.firstOrNull { it.kind == MediaKind.VIDEO }
+                    val isSlowProxyOnly = topVideo != null && isSlowTikTokProxyUrl(topVideo.mediaUrl)
+                    if (!isSlowProxyOnly) {
+                        return@supervisorScope bestResult
+                    }
                 }
             }
-            null
+            bestResult
         } finally {
             jobs.forEach { it.cancel() }
             channel.close()
@@ -2030,6 +2057,43 @@ class MediaUrlResolver(
                 .trimEnd('&', '?')
             val sep = if (cleaned.contains('?')) '&' else '?'
             return "$cleaned${sep}range=$start-$endInclusive"
+        }
+
+        internal fun isSlowTikTokProxyUrl(rawUrl: String): Boolean {
+            val host = runCatching { URI(rawUrl.trim()).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            return host == "tikwm.com" || host.endsWith(".tikwm.com")
+        }
+
+        internal fun mergeTikTokResultsPreferDirectCdn(
+            first: ResolveResult.Success,
+            second: ResolveResult.Success
+        ): ResolveResult.Success {
+            val combined = (first.items + second.items)
+                .distinctBy { it.mediaUrl }
+                .sortedWith(
+                    compareBy<DownloadableMedia> {
+                        when (it.kind) {
+                            MediaKind.VIDEO -> 0
+                            MediaKind.PHOTO -> 1
+                            MediaKind.AUDIO -> 2
+                        }
+                    }.thenBy {
+                        if (isSlowTikTokProxyUrl(it.mediaUrl)) 1 else 0
+                    }.thenBy {
+                        val q = it.qualityLabel.lowercase(Locale.ROOT)
+                        when {
+                            q.contains("hd") && !q.contains("watermarked") -> 0
+                            !q.contains("watermarked") -> 1
+                            else -> 2
+                        }
+                    }
+                )
+            return first.copy(
+                pageTitle = first.pageTitle.ifBlank { second.pageTitle },
+                author = first.author.ifBlank { second.author },
+                thumbnailUrl = first.thumbnailUrl.ifBlank { second.thumbnailUrl },
+                items = combined
+            )
         }
     }
 }
