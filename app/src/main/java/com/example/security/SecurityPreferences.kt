@@ -52,7 +52,7 @@ class SecurityPreferences(
             appSelfLockEnabled = prefs[Keys.APP_SELF_LOCK_ENABLED] ?: false,
             autoVaultLockEnabled = prefs[Keys.AUTO_VAULT_LOCK_ENABLED] ?: true,
             lockOnScreenOff = prefs[Keys.LOCK_ON_SCREEN_OFF] ?: true,
-            relockTimeoutSec = prefs[Keys.RELOCK_TIMEOUT_SEC] ?: 30,
+            relockTimeoutSec = prefs[Keys.RELOCK_TIMEOUT_SEC] ?: 0,
             appLockServiceEnabled = prefs[Keys.APP_LOCK_SERVICE_ENABLED] ?: false,
             lockedAppPackages = prefs[Keys.LOCKED_APP_PACKAGES] ?: emptySet(),
             failedPinAttempts = prefs[Keys.FAILED_PIN_ATTEMPTS] ?: 0,

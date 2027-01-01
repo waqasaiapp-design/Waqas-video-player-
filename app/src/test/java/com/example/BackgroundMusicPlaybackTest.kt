@@ -324,6 +324,51 @@ class BackgroundMusicPlaybackTest {
         }
     }
 
+    @Test
+    fun `lock-screen Previous and Next switch videos via queue and single-item fallback callbacks`() {
+        val exo = ExoPlayer.Builder(app).build()
+        try {
+            val videoItems = listOf("vid_1", "vid_2", "vid_3").mapIndexed { idx, id ->
+                MediaItem.Builder()
+                    .setMediaId("content://media/external/video/media/$id")
+                    .setUri("file:///sdcard/Download/$id.mp4")
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle("Video ${idx + 1}")
+                            .setArtist("Download")
+                            .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+                            .build()
+                    )
+                    .build()
+            }
+
+            // 1. Multi-item video queue (matches fixed executeExoStart)
+            exo.setMediaItems(videoItems, /* startIndex = */ 1, /* startPositionMs = */ 8_000L)
+            val lockPlayer = PlaybackService.createLockScreenForwardingPlayer(exo)
+            lockPlayer.seekToNext()
+            assertEquals("Lock-screen Next must advance video 2 -> video 3", 2, exo.currentMediaItemIndex)
+            lockPlayer.seekToPrevious()
+            assertEquals("Lock-screen Previous must jump video 3 -> video 2", 1, exo.currentMediaItemIndex)
+            lockPlayer.seekToPrevious()
+            assertEquals("Lock-screen Previous must jump video 2 -> video 1", 0, exo.currentMediaItemIndex)
+
+            // 2. Single-item ExoPlayer fallback delegates to PlaybackController skip callbacks
+            var prevCalled = 0
+            var nextCalled = 0
+            PlaybackService.onSkipPreviousRequested = { prevCalled++; true }
+            PlaybackService.onSkipNextRequested = { nextCalled++; true }
+            exo.setMediaItem(videoItems.first(), 8_000L)
+            lockPlayer.seekToNext()
+            lockPlayer.seekToPrevious()
+            assertEquals("Single-item lock-screen Next must delegate to callback", 1, nextCalled)
+            assertEquals("Single-item lock-screen Previous must delegate to callback", 1, prevCalled)
+        } finally {
+            PlaybackService.onSkipPreviousRequested = null
+            PlaybackService.onSkipNextRequested = null
+            exo.release()
+        }
+    }
+
     private fun sampleAudio(id: String, title: String, artist: String, durationMs: Long) = MediaItemModel(
         id = id,
         uriString = "content://media/external/audio/media/$id",

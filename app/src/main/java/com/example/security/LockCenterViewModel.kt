@@ -92,7 +92,10 @@ class LockCenterViewModel(
                 isAppLockServiceRunning = AppLockService.isRunning.value
             )
         }
-        AppLockManager.syncServiceState(appContext, settingsState.value)
+        viewModelScope.launch {
+            val persisted = securityPreferences.currentState()
+            AppLockManager.syncServiceState(appContext, persisted)
+        }
     }
 
     fun navigateTo(sub: LockCenterSubScreen) {

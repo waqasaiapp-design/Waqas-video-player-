@@ -314,4 +314,216 @@ class MediaDownloaderTest {
         assertEquals("https://cdn.example.com/hd.mp4?a=1&b=2", urls.first())
         assertEquals("https://cdn.example.com/sd.mp4?a=1&b=2", urls.last())
     }
+
+    @Test
+    fun youTubeResolver_skips403BlockedClientAndSelectsWorking206Client() = runBlocking {
+        val watchHtml = """{"INNERTUBE_API_KEY":"fake_key","VISITOR_DATA":"fake_visitor"}"""
+        val blockedClientJson = """
+            {
+              "playabilityStatus": { "status": "OK" },
+              "videoDetails": { "title": "Motu Patlu Test", "author": "Kids TV" },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?id=blocked&itag=137",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "qualityLabel": "1080p",
+                    "contentLength": "5242880"
+                  },
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?id=blocked&itag=140",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 128000
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val workingClientJson = """
+            {
+              "playabilityStatus": { "status": "OK" },
+              "videoDetails": { "title": "Motu Patlu Test", "author": "Kids TV" },
+              "streamingData": {
+                "formats": [
+                  {
+                    "url": "https://rr2.googlevideo.com/videoplayback?id=working&itag=18",
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "qualityLabel": "360p",
+                    "contentLength": "2048000"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        var postCalls = 0
+        val ytResolver = YouTubeInnerTubeResolver(
+            fetchPage = { url, _, _ ->
+                if (url.contains("oembed")) null
+                else com.example.downloader.HttpTextResult(watchHtml, url, "")
+            },
+            postJson = { _, _, _, _ ->
+                postCalls++
+                if (postCalls == 1) blockedClientJson else workingClientJson
+            },
+            isSafePublicTarget = { it.startsWith("https://") },
+            probeUrl = { url, _ ->
+                if (url.contains("id=blocked")) 403 else 206
+            }
+        )
+
+        val result = ytResolver.resolve("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        assertTrue("Expected Success from fallback client, got $result", result is ResolveResult.Success)
+        val ok = result as ResolveResult.Success
+        assertEquals(1, ok.items.size)
+        assertTrue(ok.items.first().mediaUrl.contains("id=working"))
+        assertTrue("Must try a second client after first returned HTTP 403", postCalls >= 2)
+    }
+
+    @Test
+    fun youTubeResolver_returnsNeedsBrowserWhenAllClientsReturn403_andRejectsUnplayable() = runBlocking {
+        val watchHtml = """{"INNERTUBE_API_KEY":"fake_key","VISITOR_DATA":"fake_visitor"}"""
+        val blockedClientJson = """
+            {
+              "playabilityStatus": { "status": "OK" },
+              "videoDetails": { "title": "Blocked Clip", "author": "Channel" },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?id=only403&itag=137",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "height": 1080,
+                    "qualityLabel": "1080p"
+                  },
+                  {
+                    "url": "https://rr1.googlevideo.com/videoplayback?id=only403&itag=140",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\""
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val ytResolver = YouTubeInnerTubeResolver(
+            fetchPage = { url, _, _ ->
+                if (url.contains("oembed")) null
+                else com.example.downloader.HttpTextResult(watchHtml, url, "")
+            },
+            postJson = { _, _, _, _ -> blockedClientJson },
+            isSafePublicTarget = { it.startsWith("https://") },
+            probeUrl = { _, _ -> 403 }
+        )
+
+        val result = ytResolver.resolve("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        assertTrue("Must return NeedsBrowser instead of broken 403 download, got $result", result is ResolveResult.NeedsBrowser)
+        assertTrue((result as ResolveResult.NeedsBrowser).reason.contains("403"))
+
+        val unplayableJson = """
+            {
+              "playabilityStatus": { "status": "LOGIN_REQUIRED" },
+              "streamingData": {
+                "formats": [
+                  { "url": "https://rr1.googlevideo.com/videoplayback?id=login", "mimeType": "video/mp4", "qualityLabel": "360p" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsed = YouTubeInnerTubeResolver.parsePlayerJson(
+            jsonText = unplayableJson,
+            fallbackTitle = "Test",
+            fallbackAuthor = "",
+            fallbackThumb = "",
+            pageUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            requestUa = "UA",
+            includeRefererHeader = false,
+            isSafePublicTarget = { true }
+        )
+        assertTrue("Non-OK playabilityStatus must yield no streams", parsed.items.isEmpty())
+    }
+
+    @Test
+    fun youTubeHelpers_andRangeGetProbe_handle403And206Properly() {
+        assertTrue(MediaUrlResolver.isYouTubeMediaHost("https://rr3---sn-abc.googlevideo.com/videoplayback?itag=137"))
+        assertTrue(MediaUrlResolver.isYouTubeMediaHost("https://youtu.be/dQw4w9WgXcQ"))
+        assertFalse(MediaUrlResolver.isYouTubeMediaHost("https://scontent.cdninstagram.com/reel.mp4"))
+
+        assertEquals(
+            "https://rr1.googlevideo.com/videoplayback?itag=137&range=0-1023",
+            MediaUrlResolver.appendRangeQueryParam("https://rr1.googlevideo.com/videoplayback?itag=137&range=50-99", 0, 1023)
+        )
+        assertEquals(
+            5242880L,
+            com.example.downloader.MediaDownloadEngine.parseContentLengthFromUrl(
+                "https://rr1.googlevideo.com/videoplayback?itag=137&clen=5242880&ei=abc"
+            )
+        )
+        val variants = com.example.downloader.MediaDownloadEngine.buildYouTubeHeaderVariants(
+            mapOf("User-Agent" to "TestUA/1.0", "Referer" to "https://www.youtube.com/")
+        )
+        assertTrue(variants.any { !it.containsKey("Referer") && !it.containsKey("Origin") })
+        assertTrue(variants.any { it["Origin"] == "https://www.youtube.com" })
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        server.createContext("/ok") { ex ->
+            val data = ByteArray(2048) { 1 }
+            ex.responseHeaders.add("Content-Type", "video/mp4")
+            ex.sendResponseHeaders(206, data.size.toLong())
+            ex.responseBody.use { it.write(data) }
+        }
+        server.createContext("/blocked") { ex ->
+            ex.sendResponseHeaders(403, -1)
+            ex.close()
+        }
+        server.start()
+        try {
+            val resolver = MediaUrlResolver(allowPrivateHostsForTesting = true)
+            assertEquals(206, resolver.probeMediaStatus("http://127.0.0.1:$port/ok", mapOf("User-Agent" to "TestUA")))
+            assertEquals(403, resolver.probeMediaStatus("http://127.0.0.1:$port/blocked", mapOf("User-Agent" to "TestUA")))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun tikTokHelpers_extractPhotoAndShareIds_htmlCanonical_andLoveTikResponse() {
+        assertEquals("7409998887776665554", MediaUrlResolver.extractTikTokVideoId("https://www.tiktok.com/@creator/photo/7409998887776665554?is_from_webapp=1"))
+        assertEquals("7409998887776665554", MediaUrlResolver.extractTikTokVideoId("https://www.tiktok.com/i18n/share/video/7409998887776665554/"))
+        assertEquals("7409998887776665554", MediaUrlResolver.extractTikTokVideoId("https://www.tiktok.com/video/7409998887776665554"))
+        assertEquals("7409998887776665554", MediaUrlResolver.extractTikTokVideoId("https://m.tiktok.com/share?item_id=7409998887776665554"))
+
+        val htmlCanonical = """<html><head><link rel="canonical" href="https://www.tiktok.com/@demo/video/7401112223334445556" /></head></html>"""
+        assertEquals(
+            "https://www.tiktok.com/@demo/video/7401112223334445556",
+            MediaUrlResolver.extractTikTokCanonicalFromHtml(htmlCanonical)
+        )
+        val htmlRefresh = """<html><head><meta http-equiv="refresh" content="0;url=https://www.tiktok.com/@demo/video/7401112223334445556" /></head></html>"""
+        assertEquals(
+            "https://www.tiktok.com/@demo/video/7401112223334445556",
+            MediaUrlResolver.extractTikTokCanonicalFromHtml(htmlRefresh)
+        )
+        val htmlItemId = """<script>{"itemInfo":{"itemStruct":{"itemId":"7401112223334445556"}}}</script>"""
+        assertEquals("7401112223334445556", MediaUrlResolver.extractTikTokVideoIdFromHtml(htmlItemId))
+
+        val loveTikJson = """
+            {
+              "status": "ok",
+              "desc": "Funny Cat Clip",
+              "author_name": "Cat Lover",
+              "cover": "https://p16.tiktokcdn.com/cover.jpg",
+              "links": [
+                { "t": "<b>MP4</b> (Watermark)", "a": "https://cdn.example.com/wm.mp4" },
+                { "t": "<b>MP4</b> HD No Watermark", "a": "https://cdn.example.com/hd.mp4" },
+                { "t": "<b>MP3</b> Audio", "a": "https://cdn.example.com/audio.mp3" }
+              ]
+            }
+        """.trimIndent()
+        val parsed = MediaUrlResolver.parseLoveTikResponse(loveTikJson, "https://vt.tiktok.com/YSJC/") { it.startsWith("https://") }
+        assertTrue(parsed != null)
+        assertEquals("Funny Cat Clip", parsed!!.pageTitle)
+        assertEquals("Cat Lover", parsed.author)
+        assertEquals("https://cdn.example.com/hd.mp4", parsed.items.first().mediaUrl)
+        assertEquals("HD No Watermark", parsed.items.first().qualityLabel)
+        assertTrue(parsed.items.any { it.kind == MediaKind.AUDIO && it.mediaUrl == "https://cdn.example.com/audio.mp3" })
+    }
 }

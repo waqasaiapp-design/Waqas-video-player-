@@ -216,7 +216,7 @@ class PlaybackController(
                 }
                 Player.STATE_ENDED -> {
                     val p = getActiveExoPlayerIfReady()
-                    val queueManagedByExo = _uiState.value.isAudioOnlyMode && (p?.mediaItemCount ?: 0) > 1
+                    val queueManagedByExo = (p?.mediaItemCount ?: 0) > 1
                     _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
                     saveCurrentPosition(resetIfFinished = true)
                     if (!queueManagedByExo) {
@@ -256,7 +256,9 @@ class PlaybackController(
             }
             scope.launch {
                 repository.markPlayed(matchedItem)
-                saveMusicSessionInternal(matchedItem, pos, state.queue)
+                if (state.isAudioOnlyMode || !matchedItem.isVideo) {
+                    saveMusicSessionInternal(matchedItem, pos, state.queue)
+                }
             }
             if (state.isAudioOnlyMode) {
                 loadAndApplyArtwork(matchedItem, state.queue, matchedIndex)
@@ -329,6 +331,22 @@ class PlaybackController(
 
     init {
         PlaybackService.stopCallback = { stopPlayback() }
+        PlaybackService.onSkipPreviousRequested = {
+            if (_uiState.value.queue.size > 1) {
+                mainHandler.post { playPrevious() }
+                true
+            } else {
+                false
+            }
+        }
+        PlaybackService.onSkipNextRequested = {
+            if (_uiState.value.queue.size > 1) {
+                mainHandler.post { playNext(autoAdvance = false) }
+                true
+            } else {
+                false
+            }
+        }
         PlaybackService.onServiceReady = { player ->
             mainHandler.post {
                 attachExoListenerTo(player)
@@ -1564,7 +1582,7 @@ class PlaybackController(
         }
 
         val exo = getActiveExoPlayerIfReady()
-        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && exo.mediaItemCount > 1) {
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && exo != null && exo.mediaItemCount > 1) {
             if (!autoAdvance || state.repeatMode == RepeatModeOption.ALL || exo.hasNextMediaItem() || state.shuffleEnabled) {
                 PlaybackService.jumpToNextTrack(exo)
                 return
@@ -1596,7 +1614,7 @@ class PlaybackController(
         if (state.queue.isEmpty()) return
 
         val exo = getActiveExoPlayerIfReady()
-        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && exo.mediaItemCount > 1) {
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && exo != null && exo.mediaItemCount > 1) {
             PlaybackService.jumpToPreviousTrack(exo)
             return
         }
@@ -1635,11 +1653,13 @@ class PlaybackController(
             )
         }
         val exo = getActiveExoPlayerIfReady()
-        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && exo.mediaItemCount > 0) {
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && exo != null && exo.mediaItemCount > 0) {
             exo.addMediaItem(buildMediaItem(item, MusicArtworkLoader.getCached(item.albumArtUri ?: item.uriString)))
         }
-        state.currentItem?.let { current ->
-            scope.launch { saveMusicSessionInternal(current, state.positionMs, newQueue, forceQueue = true) }
+        if (state.isAudioOnlyMode) {
+            state.currentItem?.let { current ->
+                scope.launch { saveMusicSessionInternal(current, state.positionMs, newQueue, forceQueue = true) }
+            }
         }
     }
 
@@ -1656,7 +1676,7 @@ class PlaybackController(
         }
         _uiState.update { it.copy(queue = mutable, currentIndex = newIndex) }
         val exo = getActiveExoPlayerIfReady()
-        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && index in 0 until exo.mediaItemCount) {
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && exo != null && index in 0 until exo.mediaItemCount) {
             exo.removeMediaItem(index)
         }
         val active = mutable.getOrNull(newIndex) ?: state.currentItem
@@ -1669,7 +1689,7 @@ class PlaybackController(
         val state = _uiState.value
         if (index !in state.queue.indices) return
         val exo = getActiveExoPlayerIfReady()
-        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && index in 0 until exo.mediaItemCount) {
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && exo != null && index in 0 until exo.mediaItemCount) {
             exo.seekToDefaultPosition(index)
             exo.playWhenReady = true
             return
@@ -2240,18 +2260,20 @@ class PlaybackController(
             .build()
         player.shuffleModeEnabled = _uiState.value.shuffleEnabled
         player.repeatMode = toExoRepeatMode(_uiState.value.repeatMode)
-        logDiag("Attempt: Media3 ExoPlayer (single PlaybackService, queue=${if (isAudioOnly) queue.size else 1})")
+        logDiag("Attempt: Media3 ExoPlayer (single PlaybackService, queue=${queue.size.coerceAtLeast(1)})")
 
         val safeStart = startPosMs.coerceAtLeast(0L)
-        if (isAudioOnly && queue.isNotEmpty()) {
+        if (queue.isNotEmpty()) {
             val targetIdx = queue.indexOfFirst { it.uriString == item.uriString }.coerceAtLeast(0)
             val mediaItems = queue.map { qItem ->
                 val engineQ = if (qItem.uriString == item.uriString) playbackItemFor(qItem) else qItem
                 buildMediaItem(engineQ, MusicArtworkLoader.getCached(qItem.albumArtUri ?: qItem.uriString))
             }
             player.setMediaItems(mediaItems, targetIdx, safeStart)
-            scope.launch { saveMusicSessionInternal(item, safeStart, queue, forceQueue = true) }
-            loadAndApplyArtwork(item, queue, targetIdx)
+            if (isAudioOnly || !item.isVideo) {
+                scope.launch { saveMusicSessionInternal(item, safeStart, queue, forceQueue = true) }
+                loadAndApplyArtwork(item, queue, targetIdx)
+            }
         } else {
             val engineItem = playbackItemFor(item)
             val mediaItem = buildMediaItem(engineItem, MusicArtworkLoader.getCached(item.albumArtUri ?: item.uriString))

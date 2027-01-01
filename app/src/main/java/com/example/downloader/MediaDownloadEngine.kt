@@ -39,13 +39,17 @@ import java.util.concurrent.ConcurrentHashMap
 class MediaDownloadEngine(
     private val context: Context,
     private val dao: AppDao,
-    private val allowPrivateHostsForTesting: Boolean = false
+    private val allowPrivateHostsForTesting: Boolean = false,
+    private val cookieProvider: (String) -> String = { "" }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val requestHeadersById = ConcurrentHashMap<String, Map<String, String>>()
     private val companionAudioById = ConcurrentHashMap<String, Pair<String, String>>()
-    private val resolver = MediaUrlResolver(allowPrivateHostsForTesting = allowPrivateHostsForTesting)
+    private val resolver = MediaUrlResolver(
+        allowPrivateHostsForTesting = allowPrivateHostsForTesting,
+        cookieProvider = cookieProvider
+    )
 
     private val _completedEvents = MutableSharedFlow<DownloadCompletedEvent>(extraBufferCapacity = 16)
     val completedEvents: SharedFlow<DownloadCompletedEvent> = _completedEvents.asSharedFlow()
@@ -191,28 +195,237 @@ class MediaDownloadEngine(
         activeJobs[id] = job
     }
 
+    private sealed class StreamAttempt {
+        data class Downloaded(
+            val downloadedBytes: Long,
+            val totalBytes: Long,
+            val resolvedMime: String,
+            val kind: MediaKind,
+            val usedHeaders: Map<String, String>
+        ) : StreamAttempt()
+
+        data class Failed(val httpCode: Int, val message: String) : StreamAttempt()
+    }
+
     private suspend fun executeDownload(id: String) {
         var entity = dao.getDownload(id) ?: return
         val tempFile = tempFileFor(id)
         tempFile.parentFile?.mkdirs()
 
-        val existingBytes = if (tempFile.exists()) tempFile.length() else 0L
-        var urlToFetch = entity.sourceUrl
-        if (!resolver.isSafePublicTarget(urlToFetch)) {
+        val initialUrl = entity.sourceUrl
+        if (!resolver.isSafePublicTarget(initialUrl)) {
             throw IllegalArgumentException("Blocked unsafe download URL.")
         }
 
-        val headers = requestHeadersById[id].orEmpty()
+        val baseHeaders = requestHeadersById[id].orEmpty()
+        var currentEntity = entity
+        var usedHeaders = baseHeaders
+        var attempt = attemptStreamWithFallbacks(
+            urlToFetch = initialUrl,
+            baseHeaders = baseHeaders,
+            entity = currentEntity,
+            tempFile = tempFile,
+            allowResume = tempFile.exists() && tempFile.length() > 0L
+        )
+
+        // If HTTP 403/401/410 (e.g., YouTube PO-token/signature block or expired signed URL on Retry),
+        // automatically re-resolve originalPageUrl and try fresh verified candidates (including lower-res/progressive MP4)!
+        if (attempt is StreamAttempt.Failed &&
+            attempt.httpCode in setOf(401, 403, 410) &&
+            currentEntity.originalPageUrl.isNotBlank() &&
+            resolver.isSafePublicTarget(currentEntity.originalPageUrl) &&
+            (currentEntity.originalPageUrl != initialUrl ||
+                MediaUrlResolver.isYouTubeMediaHost(currentEntity.originalPageUrl))
+        ) {
+            val reResolved = runCatching { resolver.resolve(currentEntity.originalPageUrl) }.getOrNull()
+            if (reResolved is ResolveResult.Success && reResolved.items.isNotEmpty()) {
+                val targetKind = when {
+                    currentEntity.saveLocation == "PICTURES" || currentEntity.mimeType.startsWith("image/") -> MediaKind.PHOTO
+                    currentEntity.isAudioOnly || currentEntity.mimeType.startsWith("audio/") -> MediaKind.AUDIO
+                    else -> MediaKind.VIDEO
+                }
+                val desiredScore = parseQualityScore(currentEntity.qualityLabel)
+                val candidates = reResolved.items
+                    .filter { it.kind == targetKind }
+                    .ifEmpty { reResolved.items.filter { it.kind == MediaKind.VIDEO }.ifEmpty { reResolved.items } }
+                    .sortedWith(
+                        compareBy<DownloadableMedia> {
+                            when {
+                                it.kind == MediaKind.VIDEO && desiredScore > 0 && parseQualityScore(it.qualityLabel) == desiredScore -> 0
+                                it.kind == MediaKind.VIDEO && it.audioCompanionUrl == null && !it.qualityLabel.contains("No Audio") -> 1
+                                it.kind == MediaKind.VIDEO && it.audioCompanionUrl != null -> 2
+                                it.kind == MediaKind.VIDEO -> 3
+                                else -> 4
+                            }
+                        }.thenByDescending { parseQualityScore(it.qualityLabel) }
+                    )
+                    .distinctBy { it.mediaUrl }
+                    .take(4)
+
+                for (cand in candidates) {
+                    if (!resolver.isSafePublicTarget(cand.mediaUrl)) continue
+                    tempFile.delete()
+                    requestHeadersById[id] = cand.headers
+                    if (!cand.audioCompanionUrl.isNullOrBlank()) {
+                        companionAudioById[id] = cand.audioCompanionUrl to (cand.audioCompanionMime ?: "audio/mp4")
+                    } else {
+                        companionAudioById.remove(id)
+                    }
+                    currentEntity = currentEntity.copy(
+                        sourceUrl = cand.mediaUrl,
+                        mimeType = cand.mimeType,
+                        formatLabel = cand.formatLabel,
+                        qualityLabel = cand.qualityLabel,
+                        totalBytes = cand.sizeBytesEstimate.coerceAtLeast(0L),
+                        downloadedBytes = 0L,
+                        errorMessage = null,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    dao.upsertDownload(currentEntity)
+                    usedHeaders = cand.headers
+                    attempt = attemptStreamWithFallbacks(
+                        urlToFetch = cand.mediaUrl,
+                        baseHeaders = cand.headers,
+                        entity = currentEntity,
+                        tempFile = tempFile,
+                        allowResume = false
+                    )
+                    if (attempt is StreamAttempt.Downloaded) break
+                }
+            }
+        }
+
+        if (attempt is StreamAttempt.Failed) {
+            val isYouTube = currentEntity.platform.equals(SocialPlatform.YOUTUBE.name, ignoreCase = true) ||
+                MediaUrlResolver.isYouTubeMediaHost(currentEntity.sourceUrl) ||
+                MediaUrlResolver.isYouTubeMediaHost(currentEntity.originalPageUrl)
+            if (attempt.httpCode == 403 && isYouTube) {
+                throw IllegalStateException("YouTube blocked direct download (HTTP 403). Open in Smart Browser to play and save this video.")
+            }
+            throw IllegalStateException(attempt.message)
+        }
+
+        val success = attempt as StreamAttempt.Downloaded
+        if (tempFile.length() <= 0L) {
+            throw IllegalStateException("Downloaded file is empty.")
+        }
+
+        var fileToPersist = tempFile
+        var audioTmp: File? = null
+        var muxedTmp: File? = null
+        val companionAudio = companionAudioById[id]
+        if (companionAudio != null && success.kind == MediaKind.VIDEO && success.resolvedMime.startsWith("video/mp4")) {
+            audioTmp = File(context.cacheDir, "waqas_downloads_tmp/${id}_audio.part")
+            muxedTmp = File(context.cacheDir, "waqas_downloads_tmp/${id}_muxed.mp4")
+            val audioDownloaded = downloadSidecarAudio(companionAudio.first, usedHeaders, audioTmp)
+            if (audioDownloaded && muxVideoAndAudio(tempFile, audioTmp, muxedTmp) && muxedTmp.length() > 0L) {
+                fileToPersist = muxedTmp
+            }
+        }
+
+        val (savedUri, savedPath) = persistToMediaStore(fileToPersist, currentEntity.fileName, success.resolvedMime, success.kind)
+        val finalSize = fileToPersist.length().coerceAtLeast(success.downloadedBytes)
+        tempFile.delete()
+        audioTmp?.delete()
+        muxedTmp?.delete()
+        requestHeadersById.remove(id)
+        companionAudioById.remove(id)
+
+        val done = currentEntity.copy(
+            downloadedBytes = finalSize,
+            totalBytes = finalSize,
+            mimeType = success.resolvedMime,
+            status = DownloadTaskStatus.COMPLETED.name,
+            speedBytesPerSec = 0L,
+            etaSeconds = 0L,
+            savedUriString = savedUri,
+            savedAbsolutePath = savedPath,
+            errorMessage = null,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        dao.upsertDownload(done)
+        _completedEvents.tryEmit(
+            DownloadCompletedEvent(
+                id = id,
+                fileName = currentEntity.fileName,
+                kind = success.kind,
+                savedUriString = savedUri
+            )
+        )
+    }
+
+    private suspend fun attemptStreamWithFallbacks(
+        urlToFetch: String,
+        baseHeaders: Map<String, String>,
+        entity: DownloadEntity,
+        tempFile: File,
+        allowResume: Boolean
+    ): StreamAttempt {
+        val isYouTubeHost = MediaUrlResolver.isYouTubeMediaHost(urlToFetch)
+        val headerVariants = if (isYouTubeHost) {
+            buildYouTubeHeaderVariants(baseHeaders)
+        } else {
+            listOf(baseHeaders)
+        }
+
+        var lastFailed = StreamAttempt.Failed(0, "Download failed. Please retry.")
+
+        for ((idx, headers) in headerVariants.withIndex()) {
+            val useResume = idx == 0 && allowResume && tempFile.exists() && tempFile.length() > 0L
+            val res = attemptDirectDownload(urlToFetch, headers, entity, tempFile, useResume)
+            if (res is StreamAttempt.Downloaded) return res
+            lastFailed = res as StreamAttempt.Failed
+            // Handle HTTP 416 Range Not Satisfiable by clearing stale partial file and restarting cleanly from byte 0
+            if (lastFailed.httpCode == 416 && useResume) {
+                tempFile.delete()
+                val retryFull = attemptDirectDownload(urlToFetch, headers, entity, tempFile, false)
+                if (retryFull is StreamAttempt.Downloaded) return retryFull
+                lastFailed = retryFull as StreamAttempt.Failed
+            }
+            // Only iterate alternate header profiles on 403/401/400
+            if (lastFailed.httpCode !in setOf(400, 401, 403)) {
+                break
+            }
+        }
+
+        // For YouTube googlevideo.com streams returning 403 on open-ended GET, try chunked &range= query-param download
+        if (isYouTubeHost && lastFailed.httpCode == 403) {
+            val chunkHeaderCandidates = listOf(
+                baseHeaders,
+                mapOf("User-Agent" to ANDROID_VR_UA)
+            ).distinct()
+            for (chHeaders in chunkHeaderCandidates) {
+                tempFile.delete()
+                val chunked = attemptYouTubeChunkedDownload(urlToFetch, chHeaders, entity, tempFile)
+                if (chunked is StreamAttempt.Downloaded) return chunked
+            }
+        }
+
+        return lastFailed
+    }
+
+    private suspend fun attemptDirectDownload(
+        urlToFetch: String,
+        headers: Map<String, String>,
+        initialEntity: DownloadEntity,
+        tempFile: File,
+        tryResume: Boolean
+    ): StreamAttempt {
+        val existingBytes = if (tryResume && tempFile.exists()) tempFile.length() else 0L
+        var entity = initialEntity
         val conn = openConnectionFollowingRedirects(urlToFetch, headers, existingBytes)
         try {
             val code = conn.responseCode
             val contentType = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             if (code !in 200..299) {
-                throw IllegalStateException("Server returned HTTP $code")
+                return StreamAttempt.Failed(code, "Server returned HTTP $code")
             }
             // Prevent saving an HTML error/login page as a fake video or photo
             if (contentType == "text/html" || contentType == "application/xhtml+xml") {
-                throw IllegalStateException("Link returned a web page instead of a media file. Open in Smart Browser to play and capture it.")
+                return StreamAttempt.Failed(
+                    200,
+                    "Link returned a web page instead of a media file. Open in Smart Browser to play and capture it."
+                )
             }
 
             val isPartial = code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L
@@ -283,54 +496,127 @@ class MediaDownloadEngine(
                 }
             }
 
-            if (tempFile.length() <= 0L) {
-                throw IllegalStateException("Downloaded file is empty.")
-            }
-
-            var fileToPersist = tempFile
-            var audioTmp: File? = null
-            var muxedTmp: File? = null
-            val companionAudio = companionAudioById[id]
-            if (companionAudio != null && kind == MediaKind.VIDEO && resolvedMime.startsWith("video/mp4")) {
-                audioTmp = File(context.cacheDir, "waqas_downloads_tmp/${id}_audio.part")
-                muxedTmp = File(context.cacheDir, "waqas_downloads_tmp/${id}_muxed.mp4")
-                val audioDownloaded = downloadSidecarAudio(companionAudio.first, headers, audioTmp)
-                if (audioDownloaded && muxVideoAndAudio(tempFile, audioTmp, muxedTmp) && muxedTmp.length() > 0L) {
-                    fileToPersist = muxedTmp
-                }
-            }
-
-            val (savedUri, savedPath) = persistToMediaStore(fileToPersist, entity.fileName, resolvedMime, kind)
-            val finalSize = fileToPersist.length().coerceAtLeast(downloaded)
-            tempFile.delete()
-            audioTmp?.delete()
-            muxedTmp?.delete()
-            requestHeadersById.remove(id)
-            companionAudioById.remove(id)
-
-            val done = entity.copy(
-                downloadedBytes = finalSize,
-                totalBytes = finalSize,
-                mimeType = resolvedMime,
-                status = DownloadTaskStatus.COMPLETED.name,
-                speedBytesPerSec = 0L,
-                etaSeconds = 0L,
-                savedUriString = savedUri,
-                savedAbsolutePath = savedPath,
-                errorMessage = null,
-                updatedAtMs = System.currentTimeMillis()
-            )
-            dao.upsertDownload(done)
-            _completedEvents.tryEmit(
-                DownloadCompletedEvent(
-                    id = id,
-                    fileName = entity.fileName,
+            return if (tempFile.length() > 0L) {
+                StreamAttempt.Downloaded(
+                    downloadedBytes = downloaded,
+                    totalBytes = maxOf(totalBytes, downloaded),
+                    resolvedMime = resolvedMime,
                     kind = kind,
-                    savedUriString = savedUri
+                    usedHeaders = headers
                 )
-            )
+            } else {
+                StreamAttempt.Failed(0, "Downloaded file is empty.")
+            }
         } finally {
             conn.disconnect()
+        }
+    }
+
+    private suspend fun attemptYouTubeChunkedDownload(
+        baseUrl: String,
+        headers: Map<String, String>,
+        initialEntity: DownloadEntity,
+        destFile: File
+    ): StreamAttempt {
+        val knownLen = parseContentLengthFromUrl(baseUrl).takeIf { it > 0L } ?: initialEntity.totalBytes
+        val chunkSize = 8L * 1024L * 1024L
+        var offset = 0L
+        var total = knownLen
+        var resolvedMime = initialEntity.mimeType
+        var entity = initialEntity
+        var lastTickMs = System.currentTimeMillis()
+        var bytesSinceTick = 0L
+        val buffer = ByteArray(32 * 1024)
+
+        val kind = when {
+            resolvedMime.startsWith("image/") || entity.saveLocation == "PICTURES" -> MediaKind.PHOTO
+            resolvedMime.startsWith("audio/") || entity.isAudioOnly -> MediaKind.AUDIO
+            else -> MediaKind.VIDEO
+        }
+
+        FileOutputStream(destFile, false).use { output ->
+            while (true) {
+                val endInclusive = if (total > 0L) {
+                    minOf(offset + chunkSize - 1L, total - 1L)
+                } else {
+                    offset + chunkSize - 1L
+                }
+                if (endInclusive < offset) break
+                val chunkUrl = MediaUrlResolver.appendRangeQueryParam(baseUrl, offset, endInclusive)
+                val conn = openConnectionFollowingRedirects(chunkUrl, headers, 0L)
+                try {
+                    val code = conn.responseCode
+                    if (code == 416 && offset > 0L) break
+                    if (code !in 200..299) {
+                        return if (offset == 0L) {
+                            StreamAttempt.Failed(code, "Server returned HTTP $code")
+                        } else {
+                            break
+                        }
+                    }
+                    val ct = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                    if (ct == "text/html" || ct == "application/xhtml+xml") {
+                        return StreamAttempt.Failed(200, "Link returned a web page instead of a media file.")
+                    }
+                    if (offset == 0L && (ct.startsWith("video/") || ct.startsWith("audio/"))) {
+                        resolvedMime = ct
+                    }
+                    val chunkLen = conn.contentLengthLong
+                    if (total <= 0L) {
+                        val crTotal = conn.getHeaderField("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                        if (crTotal > 0L) total = crTotal
+                    }
+
+                    var chunkBytes = 0L
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            chunkBytes += read
+                            offset += read
+                            bytesSinceTick += read
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastTickMs
+                            if (elapsed >= 300L) {
+                                val speed = if (elapsed > 0L) (bytesSinceTick * 1000L) / elapsed else 0L
+                                val eta = if (speed > 0L && total > offset) (total - offset) / speed else -1L
+                                entity = entity.copy(
+                                    downloadedBytes = offset,
+                                    totalBytes = maxOf(total, offset),
+                                    mimeType = resolvedMime,
+                                    speedBytesPerSec = speed,
+                                    etaSeconds = eta,
+                                    status = DownloadTaskStatus.DOWNLOADING.name,
+                                    updatedAtMs = now
+                                )
+                                dao.upsertDownload(entity)
+                                lastTickMs = now
+                                bytesSinceTick = 0L
+                            }
+                        }
+                    }
+                    if (chunkBytes == 0L) break
+                    if (total > 0L && offset >= total) break
+                    if (chunkLen > 0L && chunkLen < chunkSize && total <= 0L) break
+                    if (chunkBytes < (endInclusive - (offset - chunkBytes) + 1L)) break
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            output.fd.sync()
+        }
+
+        return if (destFile.length() > 0L) {
+            StreamAttempt.Downloaded(
+                downloadedBytes = offset,
+                totalBytes = maxOf(total, offset),
+                resolvedMime = resolvedMime,
+                kind = kind,
+                usedHeaders = headers
+            )
+        } else {
+            StreamAttempt.Failed(403, "Server returned HTTP 403")
         }
     }
 
@@ -356,8 +642,12 @@ class MediaDownloadEngine(
             conn.readTimeout = 25_000
             conn.setRequestProperty("User-Agent", headers["User-Agent"] ?: MediaUrlResolver.DESKTOP_UA)
             conn.setRequestProperty("Accept", "*/*")
+            conn.setRequestProperty("Accept-Encoding", "identity")
             headers.forEach { (k, v) ->
-                if (k.equals("User-Agent", ignoreCase = true) || k.equals("Range", ignoreCase = true)) return@forEach
+                if (k.equals("User-Agent", ignoreCase = true) ||
+                    k.equals("Range", ignoreCase = true) ||
+                    k.equals("Accept-Encoding", ignoreCase = true)
+                ) return@forEach
                 if (k.equals("Cookie", ignoreCase = true) && !sameDomain) return@forEach
                 conn.setRequestProperty(k, v)
             }
@@ -381,24 +671,55 @@ class MediaDownloadEngine(
         audioUrl: String,
         headers: Map<String, String>,
         destFile: File
-    ): Boolean = runCatching {
+    ): Boolean {
         if (!resolver.isSafePublicTarget(audioUrl)) return false
-        val conn = openConnectionFollowingRedirects(audioUrl, headers, 0L)
-        try {
-            if (conn.responseCode !in 200..299) return false
-            val ct = conn.contentType?.lowercase().orEmpty()
-            if (ct.startsWith("text/html")) return false
-            conn.inputStream.use { input ->
-                FileOutputStream(destFile, false).use { out ->
-                    input.copyTo(out, 32 * 1024)
-                    out.fd.sync()
+        val isYouTube = MediaUrlResolver.isYouTubeMediaHost(audioUrl)
+        val candidates = if (isYouTube) buildYouTubeHeaderVariants(headers) else listOf(headers)
+        for (h in candidates) {
+            val ok = runCatching {
+                val conn = openConnectionFollowingRedirects(audioUrl, h, 0L)
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching false
+                    val ct = conn.contentType?.lowercase().orEmpty()
+                    if (ct.startsWith("text/html")) return@runCatching false
+                    conn.inputStream.use { input ->
+                        FileOutputStream(destFile, false).use { out ->
+                            input.copyTo(out, 32 * 1024)
+                            out.fd.sync()
+                        }
+                    }
+                    destFile.length() > 0L
+                } finally {
+                    conn.disconnect()
                 }
-            }
-            destFile.length() > 0L
-        } finally {
-            conn.disconnect()
+            }.getOrDefault(false)
+            if (ok) return true
         }
-    }.getOrDefault(false)
+        if (isYouTube) {
+            return runCatching {
+                val total = parseContentLengthFromUrl(audioUrl)
+                val chunkUrl = if (total > 0L) {
+                    MediaUrlResolver.appendRangeQueryParam(audioUrl, 0L, total - 1L)
+                } else {
+                    MediaUrlResolver.appendRangeQueryParam(audioUrl, 0L, 16L * 1024L * 1024L - 1L)
+                }
+                val conn = openConnectionFollowingRedirects(chunkUrl, mapOf("User-Agent" to ANDROID_VR_UA), 0L)
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching false
+                    conn.inputStream.use { input ->
+                        FileOutputStream(destFile, false).use { out ->
+                            input.copyTo(out, 32 * 1024)
+                            out.fd.sync()
+                        }
+                    }
+                    destFile.length() > 0L
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrDefault(false)
+        }
+        return false
+    }
 
     private fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File): Boolean {
         var videoExtractor: MediaExtractor? = null
@@ -545,5 +866,33 @@ class MediaDownloadEngine(
 
     companion object {
         private const val TAG = "MediaDownloadEngine"
+        private const val ANDROID_VR_UA =
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+        internal fun parseQualityScore(label: String): Int =
+            Regex("""(\d{3,4})p""").find(label)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+
+        internal fun parseContentLengthFromUrl(rawUrl: String): Long =
+            Regex("""[?&]clen=(\d+)""", RegexOption.IGNORE_CASE)
+                .find(rawUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+
+        internal fun buildYouTubeHeaderVariants(baseHeaders: Map<String, String>): List<Map<String, String>> {
+            val baseUa = baseHeaders["User-Agent"].takeIf { !it.isNullOrBlank() } ?: ANDROID_VR_UA
+            val stripped = baseHeaders.filterKeys {
+                !it.equals("Referer", ignoreCase = true) && !it.equals("Origin", ignoreCase = true)
+            }
+            val withYtOrigin = stripped.toMutableMap().apply {
+                put("User-Agent", baseUa)
+                put("Referer", "https://www.youtube.com/")
+                put("Origin", "https://www.youtube.com")
+            }
+            val vrProfile = mapOf("User-Agent" to ANDROID_VR_UA)
+            val mobileWebProfile = mapOf(
+                "User-Agent" to MediaUrlResolver.MOBILE_UA,
+                "Referer" to "https://www.youtube.com/",
+                "Origin" to "https://www.youtube.com"
+            )
+            return listOf(baseHeaders, stripped, withYtOrigin, vrProfile, mobileWebProfile).distinct()
+        }
     }
 }

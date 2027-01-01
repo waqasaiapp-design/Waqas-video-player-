@@ -9,6 +9,11 @@ import com.example.data.MediaScanner
 import com.example.data.SettingsDataStore
 import com.example.data.db.AppDatabase
 import com.example.player.PlaybackController
+import com.example.security.AppLockManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AppContainer(context: Application) {
     val database: AppDatabase = AppDatabase.getInstance(context)
@@ -30,7 +35,10 @@ class AppContainer(context: Application) {
     val mediaDownloadEngine: com.example.downloader.MediaDownloadEngine =
         com.example.downloader.MediaDownloadEngine(
             context = context,
-            dao = appDao
+            dao = appDao,
+            cookieProvider = { url ->
+                runCatching { android.webkit.CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+            }
         )
 }
 
@@ -38,9 +46,19 @@ class WaqasPlayerApp : Application(), ImageLoaderFactory {
     lateinit var container: AppContainer
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        appScope.launch {
+            runCatching {
+                val state = container.securityPreferences.currentState()
+                if (AppLockManager.shouldRunService(this@WaqasPlayerApp, state)) {
+                    AppLockManager.syncServiceState(this@WaqasPlayerApp, state)
+                }
+            }
+        }
     }
 
     override fun newImageLoader(): ImageLoader {

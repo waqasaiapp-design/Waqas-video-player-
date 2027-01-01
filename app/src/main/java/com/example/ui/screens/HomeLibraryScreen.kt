@@ -684,7 +684,16 @@ fun HomeLibraryScreen(
                                         modifier = Modifier
                                             .width(176.dp)
                                             .clip(RoundedCornerShape(14.dp))
-                                            .clickable { onPlayVideo(item, continueWatching) }
+                                            .clickable {
+                                                val cwQueue = if (continueWatching.size > 1) {
+                                                    continueWatching
+                                                } else if (displayedVideos.any { it.uriString == item.uriString }) {
+                                                    displayedVideos
+                                                } else {
+                                                    listOf(item) + displayedVideos
+                                                }
+                                                onPlayVideo(item, cwQueue)
+                                            }
                                     ) {
                                         Box {
                                             VideoThumbnail(

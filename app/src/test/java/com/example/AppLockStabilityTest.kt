@@ -1,7 +1,9 @@
 package com.example
 
+import android.app.AlarmManager
 import android.app.AppOpsManager
 import android.app.Notification
+import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
@@ -11,12 +13,16 @@ import android.os.Process
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
+import com.example.security.AppLockBootReceiver
 import com.example.security.AppLockManager
 import com.example.security.AppLockOverlayActivity
 import com.example.security.AppLockService
+import com.example.security.SecuritySettingsState
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -174,5 +180,99 @@ class AppLockStabilityTest {
 
         val detected = AppLockManager.queryLatestForegroundPackage(context)
         assertEquals("com.whatsapp", detected)
+    }
+
+    @Test
+    fun bootReceiver_isRegisteredForBootUpdateAndUnlockBroadcasts() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pm = context.packageManager
+        val actions = listOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_USER_PRESENT
+        )
+        actions.forEach { action ->
+            val receivers = pm.queryBroadcastReceivers(Intent(action), 0)
+            val found = receivers.any { it.activityInfo.name == AppLockBootReceiver::class.java.name }
+            assertTrue("Expected AppLockBootReceiver registered for $action", found)
+        }
+    }
+
+    @Test
+    fun bootReceiver_startsServiceOnlyWhenAppLockEnabledAndPermitted() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<WaqasPlayerApp>()
+        val shadowApp = Shadows.shadowOf(app)
+        val appOps = app.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        Shadows.shadowOf(appOps).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            app.packageName,
+            AppOpsManager.MODE_ALLOWED
+        )
+        val prefs = app.container.securityPreferences
+
+        // Case 1: Disabled -> must NOT start service
+        prefs.setAppLockServiceEnabled(false)
+        shadowApp.clearStartedServices()
+        AppLockBootReceiver.handleAction(app, Intent.ACTION_BOOT_COMPLETED)
+        assertNull(shadowApp.nextStartedService)
+
+        // Case 2: PIN set + locked app + enabled -> MUST start AppLockService on reboot
+        prefs.saveNewPin("1234")
+        prefs.toggleLockedApp("com.whatsapp", true)
+        prefs.setAppLockServiceEnabled(true)
+        shadowApp.clearStartedServices()
+        AppLockBootReceiver.handleAction(app, Intent.ACTION_BOOT_COMPLETED)
+        val started = shadowApp.nextStartedService
+        assertNotNull("Expected AppLockService to start on BOOT_COMPLETED", started)
+        assertEquals(AppLockService::class.java.name, started.component?.className)
+    }
+
+    @Test
+    fun watchdogAlarm_schedulesAndCancelsCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val shadowAlarm = Shadows.shadowOf(alarmManager)
+
+        AppLockManager.cancelWatchdogRestart(context)
+        val scheduled = AppLockManager.scheduleWatchdogRestart(context, delayMs = 4_000L)
+        assertTrue(scheduled)
+        assertEquals(1, shadowAlarm.scheduledAlarms.size)
+
+        AppLockManager.cancelWatchdogRestart(context)
+        assertEquals(0, shadowAlarm.scheduledAlarms.size)
+    }
+
+    @Test
+    fun shouldRestartOnDestroy_respectsIntentionalStopAndLoadedState() {
+        val enabledState = SecuritySettingsState(
+            hasPin = true,
+            appLockServiceEnabled = true,
+            lockedAppPackages = setOf("com.whatsapp")
+        )
+        assertTrue(AppLockManager.shouldRestartOnDestroy(false, true, enabledState))
+        assertFalse(AppLockManager.shouldRestartOnDestroy(true, true, enabledState))
+        assertFalse(AppLockManager.shouldRestartOnDestroy(false, false, enabledState))
+        assertFalse(AppLockManager.shouldRestartOnDestroy(false, true, enabledState.copy(appLockServiceEnabled = false)))
+        assertFalse(AppLockManager.shouldRestartOnDestroy(false, true, enabledState.copy(lockedAppPackages = emptySet())))
+    }
+
+    @Test
+    fun screenTransitionAndUsageDenialGuards_behaveCorrectly() {
+        assertTrue(AppLockManager.shouldClearUnlocksOnScreenTransition(false, true, true))
+        assertFalse(AppLockManager.shouldClearUnlocksOnScreenTransition(true, true, true))
+        assertFalse(AppLockManager.shouldClearUnlocksOnScreenTransition(false, false, true))
+        assertFalse(AppLockManager.shouldClearUnlocksOnScreenTransition(false, true, false))
+
+        assertFalse(AppLockService.shouldStopForUsageRevocation(1))
+        assertFalse(AppLockService.shouldStopForUsageRevocation(AppLockService.MAX_CONSECUTIVE_USAGE_DENIALS - 1))
+        assertTrue(AppLockService.shouldStopForUsageRevocation(AppLockService.MAX_CONSECUTIVE_USAGE_DENIALS))
+    }
+
+    @Test
+    fun appLockService_returnsStartSticky() {
+        val service = Robolectric.buildService(AppLockService::class.java).get()
+        val result = service.onStartCommand(Intent(service, AppLockService::class.java), 0, 1)
+        assertEquals(Service.START_STICKY, result)
     }
 }

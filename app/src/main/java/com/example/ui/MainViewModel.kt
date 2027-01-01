@@ -190,9 +190,24 @@ class MainViewModel(
     fun playExternalUri(uri: Uri, mimeOverride: String? = null) {
         viewModelScope.launch {
             val item = repository.resolveExternalUri(uri, mimeOverride)
+            val library = if (item.isVideo) allVideos.value else audioTracks.value
+            val folderSiblings = library.filter {
+                (item.folderPath.isNotBlank() && it.folderPath == item.folderPath) ||
+                    (item.folderName.isNotBlank() && it.folderName == item.folderName)
+            }
+            val baseQueue = when {
+                folderSiblings.size > 1 -> folderSiblings
+                library.size > 1 -> library
+                else -> listOf(item)
+            }
+            val resolvedQueue = if (baseQueue.any { it.uriString == item.uriString }) {
+                baseQueue
+            } else {
+                listOf(item) + baseQueue
+            }
             playbackController.playItem(
                 item = item,
-                queue = listOf(item),
+                queue = resolvedQueue,
                 audioOnly = !item.isVideo,
                 openPlayerScreen = item.isVideo
             )

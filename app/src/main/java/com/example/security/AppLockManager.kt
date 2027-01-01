@@ -1,6 +1,8 @@
 package com.example.security
 
+import android.app.AlarmManager
 import android.app.AppOpsManager
+import android.app.PendingIntent
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
@@ -9,7 +11,9 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -27,6 +31,9 @@ object AppLockManager {
     const val OVERLAY_LAUNCH_THROTTLE_MS = 1800L
     const val DEFAULT_USAGE_LOOKBACK_MS = 180_000L
     private const val USAGE_STATS_FALLBACK_WINDOW_MS = 600_000L
+    private const val WATCHDOG_REQUEST_CODE = 7709
+    const val DEFAULT_WATCHDOG_DELAY_MS = 3_000L
+    const val RETRY_WATCHDOG_DELAY_MS = 15_000L
 
     private val temporaryUnlocks = ConcurrentHashMap<String, Long>()
     @Volatile private var settingsGraceUntilMs: Long = 0L
@@ -66,6 +73,29 @@ object AppLockManager {
 
     fun hasOverlayPermission(context: Context): Boolean {
         return runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+    }
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(context.packageName)
+        }.getOrDefault(false)
+    }
+
+    fun openBatteryOptimizationSettings(context: Context): Boolean {
+        grantSettingsGracePeriod(durationMs = 30_000L)
+        val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val appInfoIntent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null)
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(listIntent); true }
+            .getOrElse { runCatching { context.startActivity(appInfoIntent); true }.getOrDefault(false) }
     }
 
     /**
@@ -356,13 +386,80 @@ object AppLockManager {
         )
     }
 
+    fun shouldRunService(context: Context, settings: SecuritySettingsState): Boolean {
+        return shouldRunService(settings, hasUsageStatsPermission(context))
+    }
+
+    fun shouldRunService(settings: SecuritySettingsState, hasUsageAccess: Boolean): Boolean {
+        return settings.appLockServiceEnabled &&
+            settings.hasPin &&
+            settings.lockedAppPackages.isNotEmpty() &&
+            hasUsageAccess
+    }
+
+    fun shouldRestartOnDestroy(
+        stoppedIntentionally: Boolean,
+        hasLoadedSettings: Boolean,
+        settings: SecuritySettingsState
+    ): Boolean {
+        return !stoppedIntentionally &&
+            hasLoadedSettings &&
+            settings.appLockServiceEnabled &&
+            settings.hasPin &&
+            settings.lockedAppPackages.isNotEmpty()
+    }
+
+    fun shouldClearUnlocksOnScreenTransition(
+        wasScreenInteractive: Boolean,
+        isScreenInteractiveNow: Boolean,
+        lockOnScreenOff: Boolean
+    ): Boolean {
+        return lockOnScreenOff && !wasScreenInteractive && isScreenInteractiveNow
+    }
+
+    fun scheduleWatchdogRestart(context: Context, delayMs: Long = DEFAULT_WATCHDOG_DELAY_MS): Boolean {
+        return runCatching {
+            val appCtx = context.applicationContext
+            val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                ?: return@runCatching false
+            val restartIntent = Intent(appCtx, AppLockBootReceiver::class.java).apply {
+                action = AppLockBootReceiver.ACTION_WATCHDOG_RESTART
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pi = PendingIntent.getBroadcast(appCtx, WATCHDOG_REQUEST_CODE, restartIntent, flags)
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1_000L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
+            Log.i(TAG, "Scheduled AppLock watchdog restart in ${delayMs}ms.")
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to schedule AppLock watchdog restart: ${err.javaClass.simpleName}: ${err.message}")
+        }.getOrDefault(false)
+    }
+
+    fun cancelWatchdogRestart(context: Context) {
+        runCatching {
+            val appCtx = context.applicationContext
+            val alarmManager = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val restartIntent = Intent(appCtx, AppLockBootReceiver::class.java).apply {
+                action = AppLockBootReceiver.ACTION_WATCHDOG_RESTART
+            }
+            val flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            val existing = PendingIntent.getBroadcast(appCtx, WATCHDOG_REQUEST_CODE, restartIntent, flags)
+            if (existing != null) {
+                alarmManager.cancel(existing)
+                existing.cancel()
+            }
+        }
+    }
+
     fun syncServiceState(context: Context, settings: SecuritySettingsState) {
         val hasUsage = hasUsageStatsPermission(context)
         val hasOverlay = hasOverlayPermission(context)
-        val shouldRun = settings.appLockServiceEnabled &&
-            settings.hasPin &&
-            settings.lockedAppPackages.isNotEmpty() &&
-            hasUsage
+        val shouldRun = shouldRunService(settings, hasUsage)
 
         val intent = Intent(context, AppLockService::class.java)
         if (shouldRun) {
@@ -374,8 +471,11 @@ object AppLockManager {
                 Log.i(TAG, "AppLockService start requested for ${settings.lockedAppPackages.size} locked app(s).")
             }.onFailure { err ->
                 Log.w(TAG, "Failed to start AppLockService: ${err.javaClass.simpleName}: ${err.message}")
+                // Schedule a retry (e.g., if Android 12–16 rejected background FGS start momentarily).
+                scheduleWatchdogRestart(context, RETRY_WATCHDOG_DELAY_MS)
             }
         } else {
+            cancelWatchdogRestart(context)
             Log.i(
                 TAG,
                 "AppLockService stopped/skipped (enabled=${settings.appLockServiceEnabled}, " +

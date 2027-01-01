@@ -97,6 +97,9 @@ fun AppLockScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var searchQuery by remember { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("ALL") } // ALL, LOCKED, POPULAR
+    var isIgnoringBatteryOpt by remember {
+        mutableStateOf(AppLockManager.isIgnoringBatteryOptimizations(context))
+    }
     val enforcementActive = AppLockManager.isEnforcementActive(
         settings = settings,
         hasUsageAccess = hasUsageAccess,
@@ -107,6 +110,7 @@ fun AppLockScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                isIgnoringBatteryOpt = AppLockManager.isIgnoringBatteryOptimizations(context)
                 onRefreshPermissions()
             }
         }
@@ -312,6 +316,19 @@ fun AppLockScreen(
                     granted = hasOverlayPermission,
                     actionLabel = "Enable Overlay",
                     onAction = { AppLockManager.openOverlaySettings(context) }
+                )
+            }
+            item {
+                PermissionStatusCard(
+                    title = "Keep App Lock Active (Battery)",
+                    subtitle = if (isIgnoringBatteryOpt) {
+                        "Unrestricted — App Lock stays protected in background and after screen off."
+                    } else {
+                        "Set Battery to Unrestricted so your phone does not turn off App Lock after idle time."
+                    },
+                    granted = isIgnoringBatteryOpt,
+                    actionLabel = "Unrestricted",
+                    onAction = { AppLockManager.openBatteryOptimizationSettings(context) }
                 )
             }
             item {

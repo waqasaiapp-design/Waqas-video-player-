@@ -10,7 +10,8 @@ import java.util.Locale
 internal class YouTubeInnerTubeResolver(
     private val fetchPage: (url: String, userAgent: String, referer: String?) -> HttpTextResult?,
     private val postJson: (url: String, jsonBody: String, userAgent: String, extraHeaders: Map<String, String>) -> String?,
-    private val isSafePublicTarget: (String) -> Boolean
+    private val isSafePublicTarget: (String) -> Boolean,
+    private val probeUrl: (url: String, headers: Map<String, String>) -> Int = { _, _ -> 200 }
 ) {
     suspend fun resolve(url: String): ResolveResult = withContext(Dispatchers.IO) {
         val videoId = extractVideoId(url)
@@ -55,11 +56,120 @@ internal class YouTubeInnerTubeResolver(
             }
         }
 
-        val items = linkedMapOf<String, DownloadableMedia>()
+        val verifiedItems = linkedMapOf<String, DownloadableMedia>()
+        val unverifiedItems = linkedMapOf<String, DownloadableMedia>()
+        var sawBlocked403 = false
+        val isMusicUrl = url.lowercase(Locale.ROOT).contains("music.youtube.com")
+
+        fun evaluateParsedCandidate(parsed: ParsedPlayer) {
+            if (parsed.items.isEmpty()) return
+            title = parsed.title
+            author = parsed.author
+            thumb = parsed.thumb
+
+            val rankedVideos = parsed.items
+                .filter { it.kind == MediaKind.VIDEO }
+                .sortedWith(
+                    compareBy<DownloadableMedia> {
+                        when {
+                            it.audioCompanionUrl == null && !it.qualityLabel.contains("No Audio") -> 0
+                            it.audioCompanionUrl != null -> 1
+                            else -> 2
+                        }
+                    }.thenByDescending { parseQualityScore(it.qualityLabel) }
+                )
+
+            // Probe top candidates (best muxable/adaptive + best progressive if available) so we never return a 403-blocked client!
+            val toProbe = buildList {
+                rankedVideos.firstOrNull()?.let { add(it) }
+                rankedVideos.firstOrNull { it.audioCompanionUrl == null && !it.qualityLabel.contains("No Audio") }
+                    ?.let { prog -> if (none { it.mediaUrl == prog.mediaUrl }) add(prog) }
+                rankedVideos.firstOrNull { it.mediaUrl !in map { m -> m.mediaUrl } && parseQualityScore(it.qualityLabel) in 360..720 }
+                    ?.let { add(it) }
+            }.take(3)
+
+            var anyClientVideoVerified = false
+            val verifiedUrls = hashSetOf<String>()
+            val blockedUrls = hashSetOf<String>()
+
+            for (candidate in toProbe) {
+                val videoCode = probeUrl(candidate.mediaUrl, candidate.headers)
+                if (videoCode in 200..299) {
+                    val companionUrl = candidate.audioCompanionUrl
+                    if (companionUrl != null) {
+                        val audioCode = probeUrl(companionUrl, candidate.headers)
+                        if (audioCode in 200..299) {
+                            verifiedItems.putIfAbsent(candidate.mediaUrl + "|" + companionUrl, candidate)
+                            verifiedUrls.add(candidate.mediaUrl)
+                            anyClientVideoVerified = true
+                        } else if (audioCode == 403 || audioCode == 401 || audioCode == 410) {
+                            sawBlocked403 = true
+                            // Still keep video-only as lower-priority fallback only if we didn't find a better audio pair
+                            unverifiedItems.putIfAbsent(candidate.mediaUrl + "|" + companionUrl, candidate)
+                        } else {
+                            verifiedItems.putIfAbsent(candidate.mediaUrl + "|" + companionUrl, candidate)
+                            verifiedUrls.add(candidate.mediaUrl)
+                            anyClientVideoVerified = true
+                        }
+                    } else {
+                        verifiedItems.putIfAbsent(candidate.mediaUrl + "|", candidate)
+                        verifiedUrls.add(candidate.mediaUrl)
+                        anyClientVideoVerified = true
+                    }
+                } else if (videoCode == 403 || videoCode == 401 || videoCode == 410) {
+                    sawBlocked403 = true
+                    blockedUrls.add(candidate.mediaUrl)
+                } else {
+                    // Transient/timeout (-1): keep only as unverified fallback
+                    unverifiedItems.putIfAbsent(candidate.mediaUrl + "|" + candidate.audioCompanionUrl.orEmpty(), candidate)
+                }
+            }
+
+            // Include remaining non-blocked streams from a verified client (e.g., 720p/480p/Audio Only)
+            if (anyClientVideoVerified) {
+                parsed.items.forEach { item ->
+                    if (item.mediaUrl in blockedUrls) return@forEach
+                    val key = item.mediaUrl + "|" + item.audioCompanionUrl.orEmpty()
+                    if (item.mediaUrl in verifiedUrls || item.kind == MediaKind.AUDIO) {
+                        verifiedItems.putIfAbsent(key, item)
+                    } else {
+                        unverifiedItems.putIfAbsent(key, item)
+                    }
+                }
+            } else if (isMusicUrl) {
+                parsed.items.filter { it.kind == MediaKind.AUDIO }.forEach { audio ->
+                    val code = probeUrl(audio.mediaUrl, audio.headers)
+                    if (code in 200..299) {
+                        verifiedItems.putIfAbsent(audio.mediaUrl + "|", audio)
+                    } else if (code == 403 || code == 401 || code == 410) {
+                        sawBlocked403 = true
+                    } else {
+                        unverifiedItems.putIfAbsent(audio.mediaUrl + "|", audio)
+                    }
+                }
+            }
+        }
 
         // 3. Try InnerTube /youtubei/v1/player across multiple official client profiles
+        //    Order prioritizes clients most likely to yield non-403 direct googlevideo.com URLs.
         if (videoId != null && !apiKey.isNullOrBlank()) {
             val clients = listOf(
+                ClientProfile(
+                    name = "ANDROID_VR",
+                    clientIdHeader = "28",
+                    version = "1.61.48",
+                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                    extraClientFields = mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "osName" to "Android", "osVersion" to "12L", "androidSdkVersion" to 32),
+                    includeOriginReferer = false
+                ),
+                ClientProfile(
+                    name = "ANDROID_VR",
+                    clientIdHeader = "28",
+                    version = "1.60.19",
+                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                    extraClientFields = mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "osName" to "Android", "osVersion" to "12L", "androidSdkVersion" to 32),
+                    includeOriginReferer = false
+                ),
                 ClientProfile(
                     name = "ANDROID",
                     clientIdHeader = "3",
@@ -69,11 +179,11 @@ internal class YouTubeInnerTubeResolver(
                     includeOriginReferer = false
                 ),
                 ClientProfile(
-                    name = "ANDROID_VR",
-                    clientIdHeader = "28",
-                    version = "1.61.48",
-                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                    extraClientFields = mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "osName" to "Android", "osVersion" to "12L", "androidSdkVersion" to 32),
+                    name = "ANDROID_CREATOR",
+                    clientIdHeader = "14",
+                    version = "23.47.101",
+                    userAgent = "com.google.android.apps.youtube.creator/23.47.101 (Linux; U; Android 14) gzip",
+                    extraClientFields = mapOf("androidSdkVersion" to 34, "osName" to "Android", "osVersion" to "14"),
                     includeOriginReferer = false
                 ),
                 ClientProfile(
@@ -85,12 +195,13 @@ internal class YouTubeInnerTubeResolver(
                     includeOriginReferer = false
                 ),
                 ClientProfile(
-                    name = "MWEB",
-                    clientIdHeader = "2",
-                    version = "2.20250101.00.00",
-                    userAgent = MediaUrlResolver.MOBILE_UA,
-                    extraClientFields = mapOf("osName" to "Android", "osVersion" to "14"),
-                    includeOriginReferer = true
+                    name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                    clientIdHeader = "85",
+                    version = "2.0",
+                    userAgent = MediaUrlResolver.DESKTOP_UA,
+                    extraClientFields = emptyMap(),
+                    includeThirdParty = true,
+                    includeOriginReferer = false
                 ),
                 ClientProfile(
                     name = "WEB_EMBEDDED_PLAYER",
@@ -102,13 +213,12 @@ internal class YouTubeInnerTubeResolver(
                     includeOriginReferer = true
                 ),
                 ClientProfile(
-                    name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                    clientIdHeader = "85",
-                    version = "2.0",
-                    userAgent = MediaUrlResolver.DESKTOP_UA,
-                    extraClientFields = emptyMap(),
-                    includeThirdParty = true,
-                    includeOriginReferer = false
+                    name = "MWEB",
+                    clientIdHeader = "2",
+                    version = "2.20250101.00.00",
+                    userAgent = MediaUrlResolver.MOBILE_UA,
+                    extraClientFields = mapOf("osName" to "Android", "osVersion" to "14"),
+                    includeOriginReferer = true
                 )
             )
 
@@ -117,7 +227,10 @@ internal class YouTubeInnerTubeResolver(
                 val headers = buildMap {
                     put("X-YouTube-Client-Name", profile.clientIdHeader)
                     put("X-YouTube-Client-Version", profile.version)
-                    if (profile.includeOriginReferer) put("Origin", "https://www.youtube.com")
+                    if (profile.includeOriginReferer) {
+                        put("Origin", "https://www.youtube.com")
+                        put("Referer", "https://www.youtube.com/")
+                    }
                     if (!visitorData.isNullOrBlank()) put("X-Goog-Visitor-Id", visitorData)
                 }
                 val endpoint = "https://www.youtube.com/youtubei/v1/player?key=$apiKey&prettyPrint=false"
@@ -132,12 +245,9 @@ internal class YouTubeInnerTubeResolver(
                     includeRefererHeader = profile.includeOriginReferer,
                     isSafePublicTarget = isSafePublicTarget
                 )
-                title = parsed.title
-                author = parsed.author
-                thumb = parsed.thumb
-                parsed.items.forEach { items.putIfAbsent(it.mediaUrl + "|" + (it.audioCompanionUrl.orEmpty()), it) }
-                // Stop early only once we have a progressive MP4 or a muxable adaptive MP4+M4A pair
-                if (items.values.any {
+                evaluateParsedCandidate(parsed)
+                // Stop early only once we have a PROBE-VERIFIED progressive MP4 or muxable Video+Audio pair
+                if (verifiedItems.values.any {
                         it.kind == MediaKind.VIDEO &&
                             (it.audioCompanionUrl != null || !it.qualityLabel.contains("No Audio"))
                     }
@@ -148,7 +258,7 @@ internal class YouTubeInnerTubeResolver(
         }
 
         // 4. Fallback: inspect ytInitialPlayerResponse embedded directly in watch HTML
-        if (items.values.none { it.kind == MediaKind.VIDEO } && html.isNotBlank()) {
+        if (verifiedItems.values.none { it.kind == MediaKind.VIDEO } && html.isNotBlank()) {
             MediaUrlResolver.extractBalancedJson(html, "ytInitialPlayerResponse =")?.let { embeddedJson ->
                 val parsed = parsePlayerJson(
                     jsonText = embeddedJson,
@@ -160,19 +270,24 @@ internal class YouTubeInnerTubeResolver(
                     includeRefererHeader = true,
                     isSafePublicTarget = isSafePublicTarget
                 )
-                title = parsed.title
-                author = parsed.author
-                thumb = parsed.thumb
-                parsed.items.forEach { items.putIfAbsent(it.mediaUrl + "|" + (it.audioCompanionUrl.orEmpty()), it) }
+                evaluateParsedCandidate(parsed)
             }
         }
 
-        val isMusicUrl = url.lowercase(Locale.ROOT).contains("music.youtube.com")
-        val hasAnyVideo = items.values.any { it.kind == MediaKind.VIDEO }
+        val combined = if (verifiedItems.isNotEmpty()) {
+            // Only keep verified items (plus any non-blocked backup options AFTER verified items)
+            linkedMapOf<String, DownloadableMedia>().apply {
+                putAll(verifiedItems)
+            }
+        } else {
+            unverifiedItems
+        }
 
-        if (items.isNotEmpty() && (hasAnyVideo || isMusicUrl)) {
+        val hasAnyVideo = combined.values.any { it.kind == MediaKind.VIDEO }
+
+        if (combined.isNotEmpty() && (hasAnyVideo || isMusicUrl)) {
             // Sort: progressive MP4 first, then muxable adaptive VIDEO+AUDIO, then video-only, then AUDIO last
-            val sorted = items.values.sortedWith(
+            val sorted = combined.values.sortedWith(
                 compareBy<DownloadableMedia> {
                     when {
                         it.kind == MediaKind.VIDEO && it.audioCompanionUrl == null && !it.qualityLabel.contains("No Audio") -> 0
@@ -193,12 +308,18 @@ internal class YouTubeInnerTubeResolver(
             )
         }
 
+        val reason = if (sawBlocked403) {
+            "YouTube blocked direct downloads (HTTP 403) for this video. Tap Open in Smart Browser to play and capture the live video stream."
+        } else {
+            "YouTube encrypted or restricted direct video streams for this link. Tap Open in Smart Browser to play and capture the video live."
+        }
+
         ResolveResult.NeedsBrowser(
             url = url,
             platform = SocialPlatform.YOUTUBE,
             title = title,
             thumbnailUrl = thumb,
-            reason = "YouTube encrypted or restricted direct video streams for this link. Tap Open in Smart Browser to play and capture the video live."
+            reason = reason
         )
     }
 
@@ -269,10 +390,17 @@ internal class YouTubeInnerTubeResolver(
                         thumb = thumbs.optJSONObject(thumbs.length() - 1)?.optString("url").orEmpty()
                     }
                 }
+                val playability = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+                if (playability.isNotBlank() && !playability.equals("OK", ignoreCase = true)) {
+                    return@runCatching
+                }
                 val streaming = root.optJSONObject("streamingData") ?: return@runCatching
                 val headers = buildMap {
                     put("User-Agent", requestUa)
-                    if (includeRefererHeader) put("Referer", "https://www.youtube.com/")
+                    if (includeRefererHeader) {
+                        put("Referer", "https://www.youtube.com/")
+                        put("Origin", "https://www.youtube.com")
+                    }
                 }
 
                 // 1. Progressive combined audio+video streams (best for direct MP4 Gallery save)

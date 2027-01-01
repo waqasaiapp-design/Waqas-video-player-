@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -39,13 +40,50 @@ class AppLockService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var monitorJob: Job? = null
     @Volatile private var latestSettings = SecuritySettingsState()
+    @Volatile private var hasLoadedSettings = false
+    @Volatile private var stoppedIntentionally = false
     @Volatile private var lastNotifiedOverlayState: Boolean = false
+    @Volatile private var lastObservedScreenInteractive: Boolean = true
+    @Volatile private var consecutiveUsageDeniedCount: Int = 0
     private var launcherPkg: String? = null
 
-    private val screenOffReceiver = object : BroadcastReceiver() {
+    private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF && latestSettings.lockOnScreenOff) {
-                AppLockManager.clearTemporaryUnlocks()
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    lastObservedScreenInteractive = false
+                    if (latestSettings.lockOnScreenOff) {
+                        AppLockManager.clearTemporaryUnlocks()
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (AppLockManager.shouldClearUnlocksOnScreenTransition(
+                            wasScreenInteractive = lastObservedScreenInteractive,
+                            isScreenInteractiveNow = true,
+                            lockOnScreenOff = latestSettings.lockOnScreenOff
+                        )
+                    ) {
+                        AppLockManager.clearTemporaryUnlocks()
+                    }
+                    lastObservedScreenInteractive = true
+                    if (launcherPkg == null) {
+                        launcherPkg = AppLockManager.detectDefaultLauncherPackage(this@AppLockService)
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    if (AppLockManager.shouldClearUnlocksOnScreenTransition(
+                            wasScreenInteractive = lastObservedScreenInteractive,
+                            isScreenInteractiveNow = true,
+                            lockOnScreenOff = latestSettings.lockOnScreenOff
+                        )
+                    ) {
+                        AppLockManager.clearTemporaryUnlocks()
+                    }
+                    lastObservedScreenInteractive = true
+                    if (launcherPkg == null) {
+                        launcherPkg = AppLockManager.detectDefaultLauncherPackage(this@AppLockService)
+                    }
+                }
             }
         }
     }
@@ -74,24 +112,41 @@ class AppLockService : Service() {
         _isRunning.value = true
 
         runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            lastObservedScreenInteractive = pm?.isInteractive ?: true
+        }
+
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
             ContextCompat.registerReceiver(
                 this,
-                screenOffReceiver,
-                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                screenStateReceiver,
+                filter,
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
         }
 
-        val prefs = (application as WaqasPlayerApp).container.securityPreferences
-        serviceScope.launch {
-            prefs.stateFlow.collect { state ->
-                latestSettings = state
-                val overlayNow = AppLockManager.hasOverlayPermission(this@AppLockService)
-                lastNotifiedOverlayState = overlayNow
-                updateNotification(state.lockedAppPackages.size, overlayNow)
-                if (!state.appLockServiceEnabled || !state.hasPin || state.lockedAppPackages.isEmpty()) {
-                    Log.i(TAG, "Stopping AppLockService due to settings (enabled=${state.appLockServiceEnabled}, hasPin=${state.hasPin}, locked=${state.lockedAppPackages.size}).")
-                    stopSelf()
+        val prefs = (application as? WaqasPlayerApp)?.container?.securityPreferences
+        if (prefs != null) {
+            serviceScope.launch {
+                prefs.stateFlow.collect { state ->
+                    latestSettings = state
+                    hasLoadedSettings = true
+                    val overlayNow = AppLockManager.hasOverlayPermission(this@AppLockService)
+                    lastNotifiedOverlayState = overlayNow
+                    updateNotification(state.lockedAppPackages.size, overlayNow)
+                    if (!state.appLockServiceEnabled || !state.hasPin || state.lockedAppPackages.isEmpty()) {
+                        Log.i(TAG, "Stopping AppLockService due to settings (enabled=${state.appLockServiceEnabled}, hasPin=${state.hasPin}, locked=${state.lockedAppPackages.size}).")
+                        stoppedIntentionally = true
+                        AppLockManager.cancelWatchdogRestart(this@AppLockService)
+                        stopSelf()
+                    } else {
+                        stoppedIntentionally = false
+                    }
                 }
             }
         }
@@ -102,19 +157,57 @@ class AppLockService : Service() {
     private fun startMonitoring() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
             while (isActive) {
                 val settings = latestSettings
-                if (!AppLockManager.hasUsageStatsPermission(this@AppLockService)) {
-                    Log.w(TAG, "Usage Access revoked; stopping AppLockService.")
-                    stopSelf()
-                    break
+                val isInteractive = powerManager?.isInteractive ?: lastObservedScreenInteractive
+
+                // Catch screen-off → screen-on transitions even if a broadcast was delayed or dropped.
+                if (!isInteractive) {
+                    if (lastObservedScreenInteractive && settings.lockOnScreenOff) {
+                        AppLockManager.clearTemporaryUnlocks()
+                    }
+                    lastObservedScreenInteractive = false
+                    delay(SCREEN_OFF_POLL_INTERVAL_MS)
+                    continue
+                } else if (AppLockManager.shouldClearUnlocksOnScreenTransition(
+                        wasScreenInteractive = lastObservedScreenInteractive,
+                        isScreenInteractiveNow = true,
+                        lockOnScreenOff = settings.lockOnScreenOff
+                    )
+                ) {
+                    AppLockManager.clearTemporaryUnlocks()
+                    lastObservedScreenInteractive = true
+                } else {
+                    lastObservedScreenInteractive = true
                 }
+
+                if (hasLoadedSettings && !AppLockManager.hasUsageStatsPermission(this@AppLockService)) {
+                    consecutiveUsageDeniedCount += 1
+                    if (shouldStopForUsageRevocation(consecutiveUsageDeniedCount)) {
+                        Log.w(TAG, "Usage Access consistently revoked ($consecutiveUsageDeniedCount checks); stopping AppLockService.")
+                        stoppedIntentionally = true
+                        AppLockManager.cancelWatchdogRestart(this@AppLockService)
+                        stopSelf()
+                        break
+                    }
+                    delay(POLL_INTERVAL_MS)
+                    continue
+                } else {
+                    consecutiveUsageDeniedCount = 0
+                }
+
+                if (launcherPkg == null) {
+                    launcherPkg = AppLockManager.detectDefaultLauncherPackage(this@AppLockService)
+                }
+
                 val overlayNow = AppLockManager.hasOverlayPermission(this@AppLockService)
                 if (overlayNow != lastNotifiedOverlayState) {
                     lastNotifiedOverlayState = overlayNow
                     updateNotification(settings.lockedAppPackages.size, overlayNow)
                 }
-                if (settings.appLockServiceEnabled &&
+                if (hasLoadedSettings &&
+                    settings.appLockServiceEnabled &&
                     settings.hasPin &&
                     settings.lockedAppPackages.isNotEmpty()
                 ) {
@@ -172,16 +265,27 @@ class AppLockService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Keep foreground monitoring active if user swipes the main task from Recents.
+        // Keep foreground monitoring active and schedule a watchdog restart for OEM ROMs that kill on swipe.
         Log.i(TAG, "Task removed from Recents; keeping AppLockService active.")
+        if (AppLockManager.shouldRestartOnDestroy(stoppedIntentionally, hasLoadedSettings, latestSettings)) {
+            AppLockManager.scheduleWatchdogRestart(applicationContext)
+        }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         _isRunning.value = false
-        runCatching { unregisterReceiver(screenOffReceiver) }
+        val shouldRestart = AppLockManager.shouldRestartOnDestroy(
+            stoppedIntentionally = stoppedIntentionally,
+            hasLoadedSettings = hasLoadedSettings,
+            settings = latestSettings
+        )
+        runCatching { unregisterReceiver(screenStateReceiver) }
         monitorJob?.cancel()
         serviceScope.cancel()
+        if (shouldRestart) {
+            AppLockManager.scheduleWatchdogRestart(applicationContext)
+        }
         super.onDestroy()
     }
 
@@ -239,7 +343,13 @@ class AppLockService : Service() {
         private const val CHANNEL_ID = "waqas_app_lock_channel"
         private const val NOTIFICATION_ID = 7701
         private const val POLL_INTERVAL_MS = 300L
+        private const val SCREEN_OFF_POLL_INTERVAL_MS = 1_500L
+        const val MAX_CONSECUTIVE_USAGE_DENIALS = 5
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        internal fun shouldStopForUsageRevocation(consecutiveDenials: Int): Boolean {
+            return consecutiveDenials >= MAX_CONSECUTIVE_USAGE_DENIALS
+        }
     }
 }

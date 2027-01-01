@@ -186,6 +186,8 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         onServiceReady = null
+        onSkipPreviousRequested = null
+        onSkipNextRequested = null
         releaseSessionResources()
         super.onDestroy()
     }
@@ -296,6 +298,12 @@ class PlaybackService : MediaSessionService() {
         @Volatile
         var onResumptionRequested: (() -> MediaSession.MediaItemsWithStartPosition?)? = null
 
+        @Volatile
+        var onSkipPreviousRequested: (() -> Boolean)? = null
+
+        @Volatile
+        var onSkipNextRequested: (() -> Boolean)? = null
+
         /**
          * Wraps [player] so lock-screen, notification, and Bluetooth Previous/Next buttons
          * always move to the actual previous/next song in the queue immediately (rather than
@@ -334,18 +342,30 @@ class PlaybackService : MediaSessionService() {
                     if (mediaItemCount > 1) true else super.hasNextMediaItem()
 
                 override fun seekToPrevious() {
+                    if (wrappedPlayer.mediaItemCount <= 1 && onSkipPreviousRequested?.invoke() == true) {
+                        return
+                    }
                     jumpToPreviousTrack(wrappedPlayer)
                 }
 
                 override fun seekToPreviousMediaItem() {
+                    if (wrappedPlayer.mediaItemCount <= 1 && onSkipPreviousRequested?.invoke() == true) {
+                        return
+                    }
                     jumpToPreviousTrack(wrappedPlayer)
                 }
 
                 override fun seekToNext() {
+                    if (wrappedPlayer.mediaItemCount <= 1 && onSkipNextRequested?.invoke() == true) {
+                        return
+                    }
                     jumpToNextTrack(wrappedPlayer)
                 }
 
                 override fun seekToNextMediaItem() {
+                    if (wrappedPlayer.mediaItemCount <= 1 && onSkipNextRequested?.invoke() == true) {
+                        return
+                    }
                     jumpToNextTrack(wrappedPlayer)
                 }
             }
@@ -392,6 +412,9 @@ class PlaybackService : MediaSessionService() {
             val target = computePreviousTrackIndex(player.currentMediaItemIndex, count, timelinePrev)
             if (target in 0 until count) {
                 player.seekToDefaultPosition(target)
+                if (player.playbackState == Player.STATE_IDLE) {
+                    player.prepare()
+                }
                 player.playWhenReady = true
             }
         }
@@ -411,6 +434,9 @@ class PlaybackService : MediaSessionService() {
             val target = computeNextTrackIndex(player.currentMediaItemIndex, count, timelineNext)
             if (target in 0 until count) {
                 player.seekToDefaultPosition(target)
+                if (player.playbackState == Player.STATE_IDLE) {
+                    player.prepare()
+                }
                 player.playWhenReady = true
             }
         }

@@ -35,7 +35,8 @@ class MediaUrlResolver(
             )
         },
         postJson = { url, body, ua, extra -> postJson(url, body, userAgent = ua, extraHeaders = extra) },
-        isSafePublicTarget = ::isSafePublicTarget
+        isSafePublicTarget = ::isSafePublicTarget,
+        probeUrl = ::probeMediaStatus
     )
 
     suspend fun resolve(rawInput: String): ResolveResult = withContext(Dispatchers.IO) {
@@ -138,83 +139,80 @@ class MediaUrlResolver(
     }
 
     private fun resolveTikTok(resolvedUrl: String, originalUrl: String): ResolveResult {
-        val candidatesToQuery = linkedSetOf(resolvedUrl, originalUrl)
+        // Build clean, deduplicated candidate URLs (canonical first if video ID is known, short URL fallback)
+        var videoId = extractTikTokVideoId(resolvedUrl) ?: extractTikTokVideoId(originalUrl)
+        val cleanResolved = if (videoId != null && resolvedUrl.contains("/video/", ignoreCase = true)) {
+            resolvedUrl.substringBefore('?').substringBefore('#')
+        } else {
+            resolvedUrl
+        }
+        val candidatesToQuery = buildList {
+            add(cleanResolved)
+            if (originalUrl != cleanResolved && originalUrl != resolvedUrl) add(originalUrl)
+            if (videoId != null) {
+                val canonical = "https://www.tiktok.com/video/$videoId"
+                if (canonical !in this) add(canonical)
+            }
+        }.distinct()
 
-        // 1. Primary: TikWM public API (GET and POST) across both resolved & short URLs
-        for (candidate in candidatesToQuery) {
-            resolveTikTokViaTikWmGet(candidate)?.let { return it }
-            resolveTikTokViaTikWmPost(candidate)?.let { return it }
+        // 1. Primary: TikWM public API (respects 1 req/sec rate limit with backoff + hd=0 fallback)
+        for (candidate in candidatesToQuery.take(2)) {
+            when (val res = resolveTikTokViaTikWm(candidate)) {
+                is TikWmOutcome.Success -> return res.result
+                TikWmOutcome.RateLimited -> {
+                    runCatching { Thread.sleep(1_150L) }
+                    val retry = resolveTikTokViaTikWmGet(candidate, hd = false)
+                    if (retry is TikWmOutcome.Success) return retry.result
+                    break // Don't keep hammering rate-limited endpoint
+                }
+                TikWmOutcome.Failed -> {
+                    // Try hd=0 once for this URL if different from retry
+                }
+            }
         }
 
-        // 2. Fallback: Direct TikTok mobile feed API when video ID is known
-        val videoId = extractTikTokVideoId(resolvedUrl) ?: extractTikTokVideoId(originalUrl)
+        // 2. Secondary public API fallback: LoveTik (handles videos & slideshows when TikWM rejects/rate-limits)
+        for (candidate in candidatesToQuery.take(2)) {
+            resolveTikTokViaLoveTik(candidate)?.let { return it }
+        }
+
+        // 3. Direct TikTok mobile feed API across multiple regional hosts when video ID is known
         if (videoId != null) {
-            resolveTikTokViaAwemeFeed(videoId, resolvedUrl)?.let { return it }
+            resolveTikTokViaAwemeFeed(videoId, cleanResolved)?.let { return it }
         }
 
-        // 3. Fallback: TikTok embed v2 & web page (__UNIVERSAL_DATA_FOR_REHYDRATION__ / SIGI_STATE)
+        // 4. Fallback: TikTok embed v2 & web page (DESKTOP_UA + MOBILE_UA, cookies, canonical/meta-refresh, Universal Data & SIGI_STATE)
         val htmlTargets = buildList {
             if (videoId != null) add("https://www.tiktok.com/embed/v2/$videoId")
-            add(resolvedUrl)
-            if (originalUrl != resolvedUrl) add(originalUrl)
-        }
+            add(cleanResolved)
+            if (originalUrl != cleanResolved) add(originalUrl)
+        }.distinct()
 
         for (target in htmlTargets) {
-            val res = fetchTextWithMeta(target, userAgent = MOBILE_UA, referer = "https://www.tiktok.com/") ?: continue
-            val html = res.body
-            if (html.isBlank()) continue
+            val cookies = cookieProvider(target)
+            for (ua in listOf(DESKTOP_UA, MOBILE_UA)) {
+                val res = fetchTextWithMeta(
+                    url = target,
+                    userAgent = ua,
+                    referer = "https://www.tiktok.com/",
+                    initialCookies = cookies
+                ) ?: continue
+                val html = res.body
+                if (html.isBlank()) continue
 
-            val title = extractMetaContent(html, "og:title")
-                ?: extractJsonString(html, "desc")
-                ?: extractTitleTag(html)
-                ?: "TikTok Video"
-            val thumb = extractMetaContent(html, "og:image")?.let(::decodeEscapes).orEmpty()
-
-            val videoCandidates = linkedSetOf<String>()
-            extractMetaContent(html, "og:video:secure_url")?.let { videoCandidates.add(decodeEscapes(it)) }
-            extractMetaContent(html, "og:video")?.let { videoCandidates.add(decodeEscapes(it)) }
-            extractAllJsonUrls(html, listOf("playAddr", "downloadAddr", "play_addr")).forEach { videoCandidates.add(it) }
-            // Check TikTok Universal Data JSON script for playAddr / urlList
-            extractBalancedJson(html, "__UNIVERSAL_DATA_FOR_REHYDRATION__")
-                ?.let { rehydration ->
-                    extractAllJsonUrls(rehydration, listOf("playAddr", "downloadAddr")).forEach { videoCandidates.add(it) }
-                }
-            extractRegexMatches(html, """<video[^>]+src=["']([^"']+)["']""")
-                .map(::decodeEscapes)
-                .forEach { videoCandidates.add(it) }
-
-            val headers = buildMap {
-                put("User-Agent", MOBILE_UA)
-                put("Referer", "https://www.tiktok.com/")
-                if (res.cookies.isNotBlank()) put("Cookie", res.cookies)
-            }
-
-            val found = videoCandidates
-                .filter(::isSafePublicTarget)
-                .mapIndexed { idx, mediaUrl ->
-                    DownloadableMedia(
-                        id = shortHash(mediaUrl),
-                        title = title,
-                        mediaUrl = mediaUrl,
-                        thumbnailUrl = thumb,
-                        mimeType = "video/mp4",
-                        qualityLabel = if (idx == 0) "HD Video" else "Video Option ${idx + 1}",
-                        formatLabel = "MP4",
-                        kind = MediaKind.VIDEO,
-                        headers = headers,
-                        platform = SocialPlatform.TIKTOK,
-                        pageUrl = resolvedUrl
-                    )
+                // If a vt.tiktok.com short link returned 200 HTML instead of HTTP 302, extract canonical/meta-refresh video URL & retry APIs once!
+                if (videoId == null) {
+                    val discoveredUrl = extractTikTokCanonicalFromHtml(html)
+                    val discoveredId = discoveredUrl?.let(::extractTikTokVideoId) ?: extractTikTokVideoIdFromHtml(html)
+                    if (discoveredId != null) {
+                        videoId = discoveredId
+                        val canonicalUrl = discoveredUrl ?: "https://www.tiktok.com/video/$discoveredId"
+                        resolveTikTokViaLoveTik(canonicalUrl)?.let { return it }
+                        resolveTikTokViaAwemeFeed(discoveredId, canonicalUrl)?.let { return it }
+                    }
                 }
 
-            if (found.isNotEmpty()) {
-                return ResolveResult.Success(
-                    pageTitle = title.take(100),
-                    thumbnailUrl = thumb,
-                    platform = SocialPlatform.TIKTOK,
-                    pageUrl = resolvedUrl,
-                    items = found
-                )
+                parseTikTokHtml(html, ua, res.cookies, cleanResolved)?.let { return it }
             }
         }
 
@@ -225,35 +223,141 @@ class MediaUrlResolver(
         )
     }
 
-    private fun resolveTikTokViaAwemeFeed(videoId: String, pageUrl: String): ResolveResult.Success? {
-        return runCatching {
-            val apiUrl = "https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId"
-            val jsonText = fetchTextWithMeta(
-                url = apiUrl,
-                userAgent = "com.zhiliaoapp.musically/2023501030 (Linux; U; Android 13; en_US; Pixel 7; Build/TD1A.220804.031)",
-                acceptLanguage = "en-US,en;q=0.9",
-                timeoutMs = 10_000,
-                extraHeaders = mapOf("Accept" to "application/json")
-            )?.body ?: return null
-            val root = JSONObject(jsonText)
-            val list = root.optJSONArray("aweme_list") ?: return null
-            if (list.length() == 0) return null
-            val aweme = (0 until list.length())
-                .mapNotNull { list.optJSONObject(it) }
-                .firstOrNull { it.optString("aweme_id") == videoId }
-                ?: list.optJSONObject(0)
-                ?: return null
-            val title = aweme.optString("desc").ifBlank { "TikTok Video" }.take(100)
-            val author = aweme.optJSONObject("author")?.optString("nickname").orEmpty()
-            val videoObj = aweme.optJSONObject("video") ?: return null
-            val cover = videoObj.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0).orEmpty()
-            val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://www.tiktok.com/")
+    private fun parseTikTokHtml(
+        html: String,
+        ua: String,
+        cookies: String,
+        pageUrl: String
+    ): ResolveResult.Success? {
+        val title = extractMetaContent(html, "og:title")
+            ?: extractJsonString(html, "desc")
+            ?: extractTitleTag(html)
+            ?: "TikTok Video"
+        val thumb = extractMetaContent(html, "og:image")?.let(::decodeEscapes).orEmpty()
 
-            val items = mutableListOf<DownloadableMedia>()
-            val playUrls = videoObj.optJSONObject("play_addr")?.optJSONArray("url_list")
-            if (playUrls != null && playUrls.length() > 0) {
-                val u = playUrls.optString(0).trim()
-                if (isSafePublicTarget(u)) {
+        val videoCandidates = linkedSetOf<String>()
+        extractMetaContent(html, "og:video:secure_url")?.let { videoCandidates.add(decodeEscapes(it)) }
+        extractMetaContent(html, "og:video")?.let { videoCandidates.add(decodeEscapes(it)) }
+        extractAllJsonUrls(html, listOf("playAddr", "downloadAddr", "play_addr")).forEach { videoCandidates.add(it) }
+
+        listOf("__UNIVERSAL_DATA_FOR_REHYDRATION__", "SIGI_STATE").forEach { marker ->
+            extractBalancedJson(html, marker)?.let { blob ->
+                extractAllJsonUrls(blob, listOf("playAddr", "downloadAddr", "UrlList")).forEach { videoCandidates.add(it) }
+            }
+        }
+        extractRegexMatches(html, """<video[^>]+src=["']([^"']+)["']""")
+            .map(::decodeEscapes)
+            .forEach { videoCandidates.add(it) }
+
+        val headers = buildMap {
+            put("User-Agent", ua)
+            put("Referer", "https://www.tiktok.com/")
+            if (cookies.isNotBlank()) put("Cookie", cookies)
+        }
+
+        val found = videoCandidates
+            .filter(::isSafePublicTarget)
+            .filterNot {
+                val lower = it.lowercase(Locale.ROOT)
+                lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
+            }
+            .mapIndexed { idx, mediaUrl ->
+                DownloadableMedia(
+                    id = shortHash(mediaUrl),
+                    title = title,
+                    mediaUrl = mediaUrl,
+                    thumbnailUrl = thumb,
+                    mimeType = "video/mp4",
+                    qualityLabel = if (idx == 0) "HD Video" else "Video Option ${idx + 1}",
+                    formatLabel = "MP4",
+                    kind = MediaKind.VIDEO,
+                    headers = headers,
+                    platform = SocialPlatform.TIKTOK,
+                    pageUrl = pageUrl
+                )
+            }
+
+        if (found.isEmpty()) return null
+        return ResolveResult.Success(
+            pageTitle = title.take(100),
+            thumbnailUrl = thumb,
+            platform = SocialPlatform.TIKTOK,
+            pageUrl = pageUrl,
+            items = found
+        )
+    }
+
+    private fun resolveTikTokViaAwemeFeed(videoId: String, pageUrl: String): ResolveResult.Success? {
+        val hosts = listOf(
+            "https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId",
+            "https://api22-normal-c-useast2a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId",
+            "https://api16-normal-c-useast2a.tiktokv.com/aweme/v1/feed/?aweme_id=$videoId"
+        )
+        val appUa = "com.zhiliaoapp.musically/2023501030 (Linux; U; Android 14; en_US; Pixel 8; Build/UQ1A.240205.002)"
+        for (apiUrl in hosts) {
+            val parsed = runCatching {
+                val jsonText = fetchTextWithMeta(
+                    url = apiUrl,
+                    userAgent = appUa,
+                    acceptLanguage = "en-US,en;q=0.9",
+                    timeoutMs = 10_000,
+                    extraHeaders = mapOf("Accept" to "application/json")
+                )?.body ?: return@runCatching null
+                val root = JSONObject(jsonText)
+                val list = root.optJSONArray("aweme_list") ?: return@runCatching null
+                if (list.length() == 0) return@runCatching null
+                val aweme = (0 until list.length())
+                    .mapNotNull { list.optJSONObject(it) }
+                    .firstOrNull { it.optString("aweme_id") == videoId }
+                    ?: list.optJSONObject(0)
+                    ?: return@runCatching null
+                val title = aweme.optString("desc").ifBlank { "TikTok Video" }.take(100)
+                val author = aweme.optJSONObject("author")?.optString("nickname").orEmpty()
+                val videoObj = aweme.optJSONObject("video")
+                val cover = videoObj?.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                val headers = mapOf("User-Agent" to appUa, "Referer" to "https://www.tiktok.com/")
+
+                val items = mutableListOf<DownloadableMedia>()
+
+                // Photo slideshow support (image_post_info)
+                val imgArray = aweme.optJSONObject("image_post_info")?.optJSONArray("images")
+                if (imgArray != null && imgArray.length() > 0) {
+                    for (i in 0 until imgArray.length()) {
+                        val imgUrl = imgArray.optJSONObject(i)
+                            ?.optJSONObject("display_image")
+                            ?.optJSONArray("url_list")
+                            ?.optString(0)
+                            ?.trim()
+                            .orEmpty()
+                        if (isSafePublicTarget(imgUrl)) {
+                            items.add(
+                                DownloadableMedia(
+                                    id = shortHash(imgUrl),
+                                    title = "${title}_photo_${i + 1}",
+                                    mediaUrl = imgUrl,
+                                    thumbnailUrl = imgUrl,
+                                    mimeType = "image/jpeg",
+                                    qualityLabel = "Photo ${i + 1} of ${imgArray.length()}",
+                                    formatLabel = "PHOTO",
+                                    kind = MediaKind.PHOTO,
+                                    headers = headers,
+                                    platform = SocialPlatform.TIKTOK,
+                                    pageUrl = pageUrl
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Video streams: play_addr -> download_addr
+                val videoUrlCandidates = linkedSetOf<String>()
+                videoObj?.optJSONObject("play_addr")?.optJSONArray("url_list")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optString(i).trim().takeIf(::isSafePublicTarget)?.let(videoUrlCandidates::add)
+                }
+                videoObj?.optJSONObject("download_addr")?.optJSONArray("url_list")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optString(i).trim().takeIf(::isSafePublicTarget)?.let(videoUrlCandidates::add)
+                }
+                videoUrlCandidates.firstOrNull()?.let { u ->
                     items.add(
                         DownloadableMedia(
                             id = shortHash(u),
@@ -270,60 +374,103 @@ class MediaUrlResolver(
                         )
                     )
                 }
-            }
-            val musicUrl = aweme.optJSONObject("music")?.optJSONObject("play_url")?.optJSONArray("url_list")?.optString(0).orEmpty()
-            if (isSafePublicTarget(musicUrl)) {
-                items.add(
-                    DownloadableMedia(
-                        id = shortHash(musicUrl),
-                        title = "${title}_audio",
-                        mediaUrl = musicUrl,
-                        thumbnailUrl = cover,
-                        mimeType = "audio/mpeg",
-                        qualityLabel = "Original Audio",
-                        formatLabel = "MP3",
-                        kind = MediaKind.AUDIO,
-                        headers = headers,
-                        platform = SocialPlatform.TIKTOK,
-                        pageUrl = pageUrl
+
+                val musicUrl = aweme.optJSONObject("music")?.optJSONObject("play_url")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                if (isSafePublicTarget(musicUrl)) {
+                    items.add(
+                        DownloadableMedia(
+                            id = shortHash(musicUrl),
+                            title = "${title}_audio",
+                            mediaUrl = musicUrl,
+                            thumbnailUrl = cover,
+                            mimeType = "audio/mpeg",
+                            qualityLabel = "Original Audio",
+                            formatLabel = "MP3",
+                            kind = MediaKind.AUDIO,
+                            headers = headers,
+                            platform = SocialPlatform.TIKTOK,
+                            pageUrl = pageUrl
+                        )
                     )
+                }
+                if (items.isEmpty()) null else ResolveResult.Success(
+                    pageTitle = title,
+                    author = author,
+                    thumbnailUrl = cover,
+                    platform = SocialPlatform.TIKTOK,
+                    pageUrl = pageUrl,
+                    items = items
                 )
-            }
-            if (items.isEmpty()) null else ResolveResult.Success(
-                pageTitle = title,
-                author = author,
-                thumbnailUrl = cover,
-                platform = SocialPlatform.TIKTOK,
-                pageUrl = pageUrl,
-                items = items
-            )
-        }.getOrNull()
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
     }
 
-    private fun resolveTikTokViaTikWmGet(url: String): ResolveResult.Success? {
+    private sealed class TikWmOutcome {
+        data class Success(val result: ResolveResult.Success) : TikWmOutcome()
+        data object RateLimited : TikWmOutcome()
+        data object Failed : TikWmOutcome()
+    }
+
+    private fun resolveTikTokViaTikWm(url: String): TikWmOutcome {
+        val postOutcome = resolveTikTokViaTikWmPost(url, hd = true)
+        if (postOutcome !is TikWmOutcome.Failed) return postOutcome
+        return resolveTikTokViaTikWmGet(url, hd = false)
+    }
+
+    private fun resolveTikTokViaTikWmGet(url: String, hd: Boolean = true): TikWmOutcome {
         return runCatching {
             val encoded = URLEncoder.encode(url, "UTF-8")
-            val apiUrl = "https://www.tikwm.com/api/?url=$encoded&hd=1"
+            val hdParam = if (hd) "1" else "0"
+            val apiUrl = "https://www.tikwm.com/api/?url=$encoded&hd=$hdParam"
             val jsonText = fetchTextWithMeta(
                 url = apiUrl,
                 userAgent = DESKTOP_UA,
                 referer = "https://www.tikwm.com/",
                 timeoutMs = 12_000
-            )?.body ?: return null
-            parseTikWmResponse(jsonText, url)
-        }.getOrNull()
+            )?.body ?: return TikWmOutcome.Failed
+            classifyTikWmResponse(jsonText, url)
+        }.getOrDefault(TikWmOutcome.Failed)
     }
 
-    private fun resolveTikTokViaTikWmPost(url: String): ResolveResult.Success? {
+    private fun resolveTikTokViaTikWmPost(url: String, hd: Boolean = true): TikWmOutcome {
+        return runCatching {
+            val encoded = URLEncoder.encode(url, "UTF-8")
+            val hdParam = if (hd) "1" else "0"
+            val jsonText = postForm(
+                url = "https://www.tikwm.com/api/",
+                formBody = "url=$encoded&hd=$hdParam",
+                userAgent = DESKTOP_UA,
+                referer = "https://www.tikwm.com/"
+            ) ?: return TikWmOutcome.Failed
+            classifyTikWmResponse(jsonText, url)
+        }.getOrDefault(TikWmOutcome.Failed)
+    }
+
+    private fun classifyTikWmResponse(jsonText: String, pageUrl: String): TikWmOutcome {
+        val success = parseTikWmResponse(jsonText, pageUrl)
+        if (success != null) return TikWmOutcome.Success(success)
+        val msg = runCatching { JSONObject(jsonText).optString("msg").lowercase(Locale.ROOT) }.getOrDefault("")
+        return if (msg.contains("limit") || msg.contains("second") || msg.contains("too fast") || msg.contains("429")) {
+            TikWmOutcome.RateLimited
+        } else {
+            TikWmOutcome.Failed
+        }
+    }
+
+    private fun resolveTikTokViaLoveTik(url: String): ResolveResult.Success? {
         return runCatching {
             val encoded = URLEncoder.encode(url, "UTF-8")
             val jsonText = postForm(
-                url = "https://www.tikwm.com/api/",
-                formBody = "url=$encoded&hd=1",
+                url = "https://lovetik.com/api/ajax/search",
+                formBody = "query=$encoded",
                 userAgent = DESKTOP_UA,
-                referer = "https://www.tikwm.com/"
+                referer = "https://lovetik.com/",
+                timeoutMs = 12_000,
+                extraHeaders = mapOf("Origin" to "https://lovetik.com", "X-Requested-With" to "XMLHttpRequest")
             ) ?: return null
-            parseTikWmResponse(jsonText, url)
+            parseLoveTikResponse(jsonText, url, ::isSafePublicTarget)
         }.getOrNull()
     }
 
@@ -1165,6 +1312,44 @@ class MediaUrlResolver(
             sb.toString()
         }
 
+    internal fun probeMediaStatus(url: String, headers: Map<String, String>): Int {
+        var current = url
+        repeat(4) {
+            if (!isSafePublicTarget(current)) return 403
+            val conn = runCatching { (URL(current).openConnection() as HttpURLConnection) }.getOrNull() ?: return -1
+            try {
+                conn.instanceFollowRedirects = false
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 6_000
+                conn.readTimeout = 6_000
+                conn.setRequestProperty("User-Agent", headers["User-Agent"] ?: DESKTOP_UA)
+                conn.setRequestProperty("Accept", "*/*")
+                conn.setRequestProperty("Accept-Encoding", "identity")
+                headers.forEach { (k, v) ->
+                    if (!k.equals("User-Agent", ignoreCase = true) &&
+                        !k.equals("Range", ignoreCase = true) &&
+                        !k.equals("Accept-Encoding", ignoreCase = true)
+                    ) {
+                        conn.setRequestProperty(k, v)
+                    }
+                }
+                conn.setRequestProperty("Range", "bytes=0-1023")
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location") ?: return -1
+                    current = resolveRelativeUrl(current, loc)
+                    return@repeat
+                }
+                return code
+            } catch (_: Throwable) {
+                return -1
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return -1
+    }
+
     fun isSafePublicTarget(rawUrl: String): Boolean {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
@@ -1231,14 +1416,150 @@ class MediaUrlResolver(
 
         fun extractTikTokVideoId(url: String): String? {
             val patterns = listOf(
-                Regex("""tiktok\.com/@[^/]+/video/(\d+)""", RegexOption.IGNORE_CASE),
+                Regex("""tiktok\.com/@[^/]+/(?:video|photo)/(\d+)""", RegexOption.IGNORE_CASE),
+                Regex("""tiktok\.com/(?:video|photo)/(\d+)""", RegexOption.IGNORE_CASE),
+                Regex("""tiktok\.com/i18n/share/video/(\d+)""", RegexOption.IGNORE_CASE),
                 Regex("""tiktok\.com/v/(\d+)""", RegexOption.IGNORE_CASE),
-                Regex("""tiktok\.com/embed/(?:v2/)?(\d+)""", RegexOption.IGNORE_CASE)
+                Regex("""tiktok\.com/embed/(?:v2/)?(\d+)""", RegexOption.IGNORE_CASE),
+                Regex("""[?&]item_id=(\d+)""", RegexOption.IGNORE_CASE)
             )
             for (p in patterns) {
                 p.find(url)?.groupValues?.getOrNull(1)?.let { return it }
             }
             return null
+        }
+
+        internal fun extractTikTokCanonicalFromHtml(html: String): String? {
+            val canonical = Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let(::decodeEscapes)
+            if (canonical != null && canonical.contains("tiktok.com", ignoreCase = true) && extractTikTokVideoId(canonical) != null) {
+                return canonical
+            }
+            val refresh = Regex("""http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s]+)""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let(::decodeEscapes)
+            if (refresh != null && refresh.contains("tiktok.com", ignoreCase = true) && extractTikTokVideoId(refresh) != null) {
+                return refresh
+            }
+            val ogUrl = Regex("""property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let(::decodeEscapes)
+            if (ogUrl != null && ogUrl.contains("tiktok.com", ignoreCase = true) && extractTikTokVideoId(ogUrl) != null) {
+                return ogUrl
+            }
+            return null
+        }
+
+        internal fun extractTikTokVideoIdFromHtml(html: String): String? {
+            val patterns = listOf(
+                Regex(""""itemId"\s*:\s*"(\d{15,22})""""),
+                Regex(""""aweme_id"\s*:\s*"(\d{15,22})""""),
+                Regex("""/@[^/"']+/video/(\d{15,22})"""),
+                Regex("""/@[^/"']+/photo/(\d{15,22})""")
+            )
+            for (p in patterns) {
+                p.find(html)?.groupValues?.getOrNull(1)?.let { return it }
+            }
+            return null
+        }
+
+        internal fun parseLoveTikResponse(
+            jsonText: String,
+            pageUrl: String,
+            isSafe: (String) -> Boolean
+        ): ResolveResult.Success? {
+            val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+            if (!root.optString("status").equals("ok", ignoreCase = true)) return null
+            val title = root.optString("desc").ifBlank { "TikTok Video" }.take(100)
+            val author = root.optString("author_name").ifBlank { root.optString("author") }
+            val cover = root.optString("cover").trim()
+            val headers = mapOf("User-Agent" to DESKTOP_UA, "Referer" to "https://lovetik.com/")
+            val items = mutableListOf<DownloadableMedia>()
+
+            val links = root.optJSONArray("links")
+            if (links != null) {
+                for (i in 0 until links.length()) {
+                    val obj = links.optJSONObject(i) ?: continue
+                    val rawUrl = obj.optString("a").trim()
+                    if (rawUrl.isBlank() || !isSafe(rawUrl)) continue
+                    val label = obj.optString("t").replace(Regex("<[^>]+>"), "").trim()
+                    val lowerLabel = label.lowercase(Locale.ROOT)
+                    when {
+                        lowerLabel.contains("mp3") || lowerLabel.contains("audio") -> {
+                            items.add(
+                                DownloadableMedia(
+                                    id = shortHash(rawUrl),
+                                    title = "${title}_audio",
+                                    mediaUrl = rawUrl,
+                                    thumbnailUrl = cover,
+                                    mimeType = "audio/mpeg",
+                                    qualityLabel = "Original Audio",
+                                    formatLabel = "MP3",
+                                    kind = MediaKind.AUDIO,
+                                    headers = headers,
+                                    platform = SocialPlatform.TIKTOK,
+                                    pageUrl = pageUrl
+                                )
+                            )
+                        }
+                        lowerLabel.contains("image") || lowerLabel.contains("photo") -> {
+                            items.add(
+                                DownloadableMedia(
+                                    id = shortHash(rawUrl),
+                                    title = "${title}_photo_${i + 1}",
+                                    mediaUrl = rawUrl,
+                                    thumbnailUrl = rawUrl,
+                                    mimeType = "image/jpeg",
+                                    qualityLabel = label.ifBlank { "Photo" },
+                                    formatLabel = "PHOTO",
+                                    kind = MediaKind.PHOTO,
+                                    headers = headers,
+                                    platform = SocialPlatform.TIKTOK,
+                                    pageUrl = pageUrl
+                                )
+                            )
+                        }
+                        else -> {
+                            val quality = when {
+                                lowerLabel.contains("hd") -> "HD No Watermark"
+                                lowerLabel.contains("watermark") && !lowerLabel.contains("no") && !lowerLabel.contains("without") -> "Watermarked Video"
+                                else -> "No Watermark MP4"
+                            }
+                            items.add(
+                                DownloadableMedia(
+                                    id = shortHash(rawUrl),
+                                    title = title,
+                                    mediaUrl = rawUrl,
+                                    thumbnailUrl = cover,
+                                    mimeType = "video/mp4",
+                                    qualityLabel = quality,
+                                    formatLabel = "MP4",
+                                    kind = MediaKind.VIDEO,
+                                    headers = headers,
+                                    platform = SocialPlatform.TIKTOK,
+                                    pageUrl = pageUrl
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            if (items.isEmpty()) return null
+            val ordered = items.sortedBy {
+                when {
+                    it.kind == MediaKind.VIDEO && it.qualityLabel.contains("HD") -> 0
+                    it.kind == MediaKind.VIDEO && !it.qualityLabel.contains("Watermarked") -> 1
+                    it.kind == MediaKind.VIDEO -> 2
+                    it.kind == MediaKind.PHOTO -> 3
+                    else -> 4
+                }
+            }.distinctBy { it.mediaUrl }
+            return ResolveResult.Success(
+                pageTitle = title,
+                author = author,
+                thumbnailUrl = cover,
+                platform = SocialPlatform.TIKTOK,
+                pageUrl = pageUrl,
+                items = ordered
+            )
         }
 
         internal fun normalizeTikWmUrl(raw: String): String {
@@ -1532,6 +1853,23 @@ class MediaUrlResolver(
                 }
             }
             return null
+        }
+
+        fun isYouTubeMediaHost(rawUrl: String): Boolean {
+            val host = runCatching { URI(rawUrl.trim()).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
+            return host == "googlevideo.com" ||
+                host.endsWith(".googlevideo.com") ||
+                host == "youtube.com" ||
+                host.endsWith(".youtube.com") ||
+                host == "youtu.be"
+        }
+
+        fun appendRangeQueryParam(rawUrl: String, start: Long, endInclusive: Long): String {
+            val cleaned = rawUrl
+                .replace(Regex("""([?&])range=[^&]*&?""", RegexOption.IGNORE_CASE), "$1")
+                .trimEnd('&', '?')
+            val sep = if (cleaned.contains('?')) '&' else '?'
+            return "$cleaned${sep}range=$start-$endInclusive"
         }
     }
 }
