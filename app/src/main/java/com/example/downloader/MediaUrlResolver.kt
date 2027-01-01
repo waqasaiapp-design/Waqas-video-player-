@@ -20,11 +20,20 @@ internal data class HttpTextResult(
 )
 
 class MediaUrlResolver(
-    private val allowPrivateHostsForTesting: Boolean = false
+    private val allowPrivateHostsForTesting: Boolean = false,
+    private val cookieProvider: (String) -> String = { "" }
 ) {
 
     private val youTubeResolver = YouTubeInnerTubeResolver(
-        fetchPage = { url, ua, referer -> fetchTextWithMeta(url, userAgent = ua, referer = referer) },
+        fetchPage = { url, ua, referer ->
+            val ytCookies = mergeCookies("CONSENT=YES+cb", cookieProvider(url))
+            fetchTextWithMeta(
+                url = url,
+                userAgent = ua,
+                referer = referer,
+                initialCookies = ytCookies
+            )
+        },
         postJson = { url, body, ua, extra -> postJson(url, body, userAgent = ua, extraHeaders = extra) },
         isSafePublicTarget = ::isSafePublicTarget
     )
@@ -450,24 +459,36 @@ class MediaUrlResolver(
 
     private fun resolveInstagram(resolvedUrl: String, originalUrl: String): ResolveResult {
         val shortcode = extractInstagramShortcode(resolvedUrl) ?: extractInstagramShortcode(originalUrl)
+        val isLikelyVideoUrl = resolvedUrl.contains("/reel/", ignoreCase = true) ||
+            resolvedUrl.contains("/reels/", ignoreCase = true) ||
+            resolvedUrl.contains("/tv/", ignoreCase = true) ||
+            originalUrl.contains("/reel/", ignoreCase = true) ||
+            originalUrl.contains("/reels/", ignoreCase = true) ||
+            originalUrl.contains("/share/r/", ignoreCase = true) ||
+            originalUrl.contains("/share/reel/", ignoreCase = true)
+
         val urlsToTry = buildList {
             if (shortcode != null) {
                 add("https://www.instagram.com/reel/$shortcode/embed/" to false)
                 add("https://www.instagram.com/p/$shortcode/embed/captioned/" to false)
                 add("https://www.instagram.com/p/$shortcode/embed/" to false)
-                add("https://www.instagram.com/p/$shortcode/?__a=1&__d=dis" to true)
-                add("https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=" +
-                    URLEncoder.encode("""{"shortcode":"$shortcode"}""", "UTF-8") to true)
             }
             add(resolvedUrl to false)
             if (originalUrl != resolvedUrl) add(originalUrl to false)
-        }
+            if (shortcode != null) {
+                add("https://www.instagram.com/p/$shortcode/?__a=1&__d=dis" to true)
+            }
+        }.distinctBy { it.first }
 
         val foundVideos = linkedSetOf<String>()
         val foundPhotos = linkedSetOf<String>()
         var title = "Instagram Media"
         var thumb = ""
-        var capturedCookies = ""
+        var capturedCookies = cookieProvider("https://www.instagram.com/")
+        var csrfToken = extractCookieValue(capturedCookies, "csrftoken")
+        var lsdToken = ""
+        var detectedVideoFlag = isLikelyVideoUrl
+        var mediaId = ""
 
         val igApiHeaders = mapOf(
             "X-IG-App-ID" to "936619743392459",
@@ -475,39 +496,72 @@ class MediaUrlResolver(
             "Accept" to "application/json,text/html,*/*"
         )
 
-        for ((target, isApiEndpoint) in urlsToTry) {
-            val res = fetchTextWithMeta(
-                url = target,
-                userAgent = DESKTOP_UA,
-                referer = "https://www.instagram.com/",
-                acceptLanguage = "en-US,en;q=0.9",
-                extraHeaders = if (isApiEndpoint) igApiHeaders else emptyMap()
-            ) ?: continue
-            val html = res.body
-            if (res.cookies.isNotBlank()) capturedCookies = res.cookies
-
-            extractMetaContent(html, "og:title")?.let { if (it.isNotBlank()) title = it }
-            extractMetaContent(html, "og:image")?.let {
+        fun scanInstagramPayload(rawBody: String) {
+            extractMetaContent(rawBody, "og:title")?.let { if (it.isNotBlank()) title = it }
+            extractMetaContent(rawBody, "og:image")?.let {
                 val decoded = decodeEscapes(it)
                 if (thumb.isBlank() && isSafePublicTarget(decoded)) thumb = decoded
             }
 
+            if (rawBody.contains(""""is_video":true""") ||
+                rawBody.contains("""\"is_video\":true""") ||
+                rawBody.contains("EmbedVideo") ||
+                rawBody.contains("video_duration") ||
+                rawBody.contains("video_dash_manifest")
+            ) {
+                detectedVideoFlag = true
+            }
+
+            if (csrfToken.isBlank()) {
+                csrfToken = extractJsonString(rawBody, "csrf_token").orEmpty()
+            }
+            if (lsdToken.isBlank()) {
+                lsdToken = Regex("""["']LSD["']\s*,\s*\[\]\s*,\s*\{\s*["']token["']\s*:\s*["']([^"']+)["']""")
+                    .find(rawBody)?.groupValues?.getOrNull(1).orEmpty()
+            }
+            if (mediaId.isBlank()) {
+                mediaId = Regex(""""(?:media_id|mediaId|pk)"\s*:\s*"?(\d{10,25})"?""")
+                    .find(rawBody)?.groupValues?.getOrNull(1).orEmpty()
+            }
+
             // OpenGraph videos
-            extractMetaContent(html, "og:video:secure_url")?.let { foundVideos.add(decodeEscapes(it)) }
-            extractMetaContent(html, "og:video")?.let { foundVideos.add(decodeEscapes(it)) }
+            extractMetaContent(rawBody, "og:video:secure_url")?.let { foundVideos.add(decodeEscapes(it)) }
+            extractMetaContent(rawBody, "og:video")?.let { foundVideos.add(decodeEscapes(it)) }
 
             // JSON video/photo payloads (also handle double-escaped JSON inside embed <script> blocks)
-            val normalizedHtml = if (html.contains("""\"video_url\"""") || html.contains("""\"video_versions\"""")) {
-                html.replace("""\"""", "\"").replace("""\\\/""", "/").replace("""\\/""", "/")
-            } else html
+            val normalizedHtml = if (
+                rawBody.contains("""\"video_url\"""") ||
+                rawBody.contains("""\"video_versions\"""") ||
+                rawBody.contains("""\"playable_url\"""") ||
+                rawBody.contains("""\"browser_native_""")
+            ) {
+                rawBody.replace("""\"""", "\"").replace("""\\\/""", "/").replace("""\\/""", "/")
+            } else rawBody
 
-            extractAllJsonUrls(normalizedHtml, listOf("video_url", "contentUrl")).forEach { foundVideos.add(it) }
+            extractAllJsonUrls(
+                normalizedHtml,
+                listOf(
+                    "video_url",
+                    "contentUrl",
+                    "playable_url_quality_hd",
+                    "playable_url",
+                    "browser_native_hd_url",
+                    "browser_native_sd_url",
+                    "playback_url"
+                )
+            ).forEach { foundVideos.add(it) }
             extractVersionedMediaUrls(normalizedHtml, "video_versions").forEach { foundVideos.add(it) }
             extractAllJsonUrls(normalizedHtml, listOf("display_url")).forEach { foundPhotos.add(it) }
             extractVersionedMediaUrls(normalizedHtml, "image_versions2").forEach { foundPhotos.add(it) }
 
-            // Direct <video src>, CDN mp4 script URLs, and EmbeddedMediaImage <img> tags
+            // Extract video <BaseURL> from DASH manifest when exposed in embed/GraphQL JSON
+            extractDashVideoUrls(normalizedHtml).forEach { foundVideos.add(it) }
+
+            // Direct <video src>, <source src>, CDN mp4 script URLs, and EmbeddedMediaImage <img> tags
             extractRegexMatches(normalizedHtml, """<video[^>]+src=["']([^"']+)["']""")
+                .map(::decodeEscapes)
+                .forEach { foundVideos.add(it) }
+            extractRegexMatches(normalizedHtml, """<source[^>]+src=["']([^"']+\.mp4[^"']*)["']""")
                 .map(::decodeEscapes)
                 .forEach { foundVideos.add(it) }
             extractRegexMatches(normalizedHtml, """(https?:\\?/\\?/[^"'\s<>]*(?:cdninstagram\.com|fbcdn\.net)[^"'\s<>]*\.mp4[^"'\s<>]*)""")
@@ -519,9 +573,68 @@ class MediaUrlResolver(
             extractRegexMatches(normalizedHtml, """src=["']([^"']+)["'][^>]*class=["']EmbeddedMediaImage["']""")
                 .map(::decodeEscapes)
                 .forEach { foundPhotos.add(it) }
+        }
 
-            // Only stop early once an actual VIDEO stream is found (otherwise keep checking endpoints for Reel video!)
+        for ((target, isApiEndpoint) in urlsToTry) {
+            val res = fetchTextWithMeta(
+                url = target,
+                userAgent = DESKTOP_UA,
+                referer = "https://www.instagram.com/",
+                acceptLanguage = "en-US,en;q=0.9",
+                extraHeaders = if (isApiEndpoint) igApiHeaders else emptyMap(),
+                initialCookies = capturedCookies
+            ) ?: continue
+            if (res.cookies.isNotBlank()) {
+                capturedCookies = mergeCookies(capturedCookies, res.cookies)
+                val c = extractCookieValue(capturedCookies, "csrftoken")
+                if (c.isNotBlank()) csrfToken = c
+            }
+            scanInstagramPayload(res.body)
             if (foundVideos.isNotEmpty()) break
+        }
+
+        // Modern Polaris GraphQL POST fallback using captured csrftoken + lsd
+        if (foundVideos.isEmpty() && shortcode != null) {
+            val gqlVars = URLEncoder.encode(
+                """{"shortcode":"$shortcode","fetch_tagged_user_count":null,"hoisted_comment_id":null,"hoisted_reply_id":null}""",
+                "UTF-8"
+            )
+            val formBody = buildString {
+                append("av=0&__d=www&__user=0&__a=1")
+                if (lsdToken.isNotBlank()) append("&lsd=${URLEncoder.encode(lsdToken, "UTF-8")}")
+                append("&variables=$gqlVars&doc_id=8845758582119845")
+            }
+            val gqlHeaders = buildMap {
+                put("X-IG-App-ID", "936619743392459")
+                put("X-ASBD-ID", "129477")
+                put("Origin", "https://www.instagram.com")
+                if (csrfToken.isNotBlank()) put("X-CSRFToken", csrfToken)
+                if (lsdToken.isNotBlank()) put("X-FB-LSD", lsdToken)
+                if (capturedCookies.isNotBlank()) put("Cookie", capturedCookies)
+            }
+            for (endpoint in listOf("https://www.instagram.com/graphql/query", "https://www.instagram.com/api/graphql")) {
+                val gqlBody = postForm(
+                    url = endpoint,
+                    formBody = formBody,
+                    userAgent = DESKTOP_UA,
+                    referer = "https://www.instagram.com/p/$shortcode/",
+                    extraHeaders = gqlHeaders
+                ) ?: continue
+                scanInstagramPayload(gqlBody)
+                if (foundVideos.isNotEmpty()) break
+            }
+        }
+
+        // Media ID v1 info fallback when media_id was discovered
+        if (foundVideos.isEmpty() && mediaId.isNotBlank()) {
+            val infoRes = fetchTextWithMeta(
+                url = "https://i.instagram.com/api/v1/media/$mediaId/info/",
+                userAgent = "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; Google; Pixel 7; panther; qcom; en_US; 458229237)",
+                referer = "https://www.instagram.com/",
+                extraHeaders = mapOf("X-IG-App-ID" to "936619743392459"),
+                initialCookies = capturedCookies
+            )
+            if (infoRes != null) scanInstagramPayload(infoRes.body)
         }
 
         val items = mutableListOf<DownloadableMedia>()
@@ -549,13 +662,26 @@ class MediaUrlResolver(
             )
         }
 
+        // Never treat a Reel/Video cover thumbnail as the post result when no video URL was found!
+        if (items.isEmpty() && detectedVideoFlag) {
+            return ResolveResult.NeedsBrowser(
+                url = resolvedUrl,
+                platform = SocialPlatform.INSTAGRAM,
+                title = title,
+                thumbnailUrl = thumb,
+                reason = "Instagram hid this Reel/video behind login or dynamic playback. Tap Open in Smart Browser to play and capture the real MP4 video."
+            )
+        }
+
         val cleanedPhotos = foundPhotos
             .filter(::isSafePublicTarget)
             .filterNot {
                 it.contains("static.cdninstagram.com") ||
                     it.contains("rsrc.php") ||
                     it.contains("s150x150") ||
-                    it.contains("s100x100")
+                    it.contains("s100x100") ||
+                    // Avoid showing a single Reel's cover thumbnail as an extra photo alongside its video
+                    (foundVideos.isNotEmpty() && foundPhotos.size == 1 && it == thumb)
             }
         cleanedPhotos.forEachIndexed { idx, imgUrl ->
             items.add(
@@ -629,12 +755,14 @@ class MediaUrlResolver(
             if (originalUrl != normalized) add(originalUrl to DESKTOP_UA)
         }.distinctBy { it.first }
 
+        val fbInitialCookies = cookieProvider("https://www.facebook.com/")
         for ((target, ua) in targets) {
             val res = fetchTextWithMeta(
                 url = target,
                 userAgent = ua,
                 referer = "https://www.facebook.com/",
-                acceptLanguage = "en-US,en;q=0.9"
+                acceptLanguage = "en-US,en;q=0.9",
+                initialCookies = fbInitialCookies
             ) ?: continue
             val html = res.body
 
@@ -889,10 +1017,14 @@ class MediaUrlResolver(
         referer: String? = null,
         acceptLanguage: String = "en-US,en;q=0.9",
         timeoutMs: Int = 12_000,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        initialCookies: String = ""
     ): HttpTextResult? {
         var current = url
         val cookieJar = linkedMapOf<String, String>()
+        if (initialCookies.isNotBlank()) {
+            parseCookieStringIntoJar(initialCookies, cookieJar)
+        }
         repeat(7) {
             if (!isSafePublicTarget(current)) return null
             val conn = runCatching { (URL(current).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
@@ -941,7 +1073,8 @@ class MediaUrlResolver(
         formBody: String,
         userAgent: String,
         referer: String? = null,
-        timeoutMs: Int = 12_000
+        timeoutMs: Int = 12_000,
+        extraHeaders: Map<String, String> = emptyMap()
     ): String? {
         if (!isSafePublicTarget(url)) return null
         val conn = runCatching { (URL(url).openConnection() as HttpURLConnection) }.getOrNull() ?: return null
@@ -956,6 +1089,7 @@ class MediaUrlResolver(
             conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
             conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
             if (!referer.isNullOrBlank()) conn.setRequestProperty("Referer", referer)
+            extraHeaders.forEach { (k, v) -> conn.setRequestProperty(k, v) }
             conn.setFixedLengthStreamingMode(bytes.size)
             conn.outputStream.use { it.write(bytes) }
             if (conn.responseCode in 200..299) readLimitedUtf8(conn) else null
@@ -1001,12 +1135,18 @@ class MediaUrlResolver(
             .filter { it.key != null && it.key.equals("Set-Cookie", ignoreCase = true) }
             .flatMap { it.value }
         for (raw in setCookies) {
-            val firstPair = raw.substringBefore(';').trim()
-            val eqIdx = firstPair.indexOf('=')
+            parseCookieStringIntoJar(raw.substringBefore(';'), jar)
+        }
+    }
+
+    private fun parseCookieStringIntoJar(rawCookies: String, jar: MutableMap<String, String>) {
+        rawCookies.split(';').forEach { part ->
+            val trimmed = part.trim()
+            val eqIdx = trimmed.indexOf('=')
             if (eqIdx > 0) {
-                val name = firstPair.substring(0, eqIdx).trim()
-                val value = firstPair.substring(eqIdx + 1).trim()
-                if (name.isNotEmpty()) jar[name] = value
+                val name = trimmed.substring(0, eqIdx).trim()
+                val value = trimmed.substring(eqIdx + 1).trim()
+                if (name.isNotEmpty() && value.isNotEmpty()) jar[name] = value
             }
         }
     }
@@ -1282,6 +1422,76 @@ class MediaUrlResolver(
                 }
             }
             return results.toList()
+        }
+
+        internal fun extractCookieValue(cookieHeader: String, name: String): String {
+            if (cookieHeader.isBlank() || name.isBlank()) return ""
+            return cookieHeader.split(';')
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("$name=") }
+                ?.substringAfter('=')
+                ?.trim()
+                .orEmpty()
+        }
+
+        internal fun mergeCookies(existing: String, incoming: String): String {
+            val map = linkedMapOf<String, String>()
+            for (source in listOf(existing, incoming)) {
+                source.split(';').forEach { part ->
+                    val trimmed = part.trim()
+                    val eqIdx = trimmed.indexOf('=')
+                    if (eqIdx > 0) {
+                        val k = trimmed.substring(0, eqIdx).trim()
+                        val v = trimmed.substring(eqIdx + 1).trim()
+                        if (k.isNotEmpty() && v.isNotEmpty()) map[k] = v
+                    }
+                }
+            }
+            return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
+
+        internal fun extractDashVideoUrls(raw: String): List<String> {
+            if (!raw.contains("AdaptationSet") && !raw.contains("BaseURL")) return emptyList()
+            val normalized = raw
+                .replace("""\u003C""", "<")
+                .replace("""\u003c""", "<")
+                .replace("""\u003E""", ">")
+                .replace("""\u003e""", ">")
+                .replace("""\u0026""", "&")
+                .replace("""\/""", "/")
+                .replace("""\"""", "\"")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+
+            val adaptationRegex = Regex("""<AdaptationSet\b[^>]*>.*?</AdaptationSet>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            val repRegex = Regex("""<Representation\b([^>]*)>(.*?)</Representation>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            val baseUrlRegex = Regex("""<BaseURL[^>]*>\s*(https?://[^<\s]+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
+            val heightRegex = Regex("""\bheight=["'](\d+)["']""", RegexOption.IGNORE_CASE)
+            val bandwidthRegex = Regex("""\bbandwidth=["'](\d+)["']""", RegexOption.IGNORE_CASE)
+
+            val ranked = mutableListOf<Triple<Int, Int, String>>()
+            adaptationRegex.findAll(normalized).forEach { setMatch ->
+                val block = setMatch.value
+                val isVideoSet = block.contains("""contentType="video"""", ignoreCase = true) ||
+                    block.contains("""contentType='video'""", ignoreCase = true) ||
+                    block.contains("""mimeType="video/""", ignoreCase = true) ||
+                    block.contains("""mimeType='video/""", ignoreCase = true)
+                if (!isVideoSet) return@forEach
+
+                repRegex.findAll(block).forEach { repMatch ->
+                    val attrs = repMatch.groupValues[1]
+                    val body = repMatch.groupValues[2]
+                    val url = baseUrlRegex.find(body)?.groupValues?.getOrNull(1)?.let(::decodeEscapes) ?: return@forEach
+                    val h = heightRegex.find(attrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    val bw = bandwidthRegex.find(attrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    ranked.add(Triple(h, bw, url))
+                }
+            }
+            return ranked
+                .sortedWith(compareByDescending<Triple<Int, Int, String>> { it.first }.thenByDescending { it.second })
+                .map { it.third }
+                .distinct()
         }
 
         private fun extractRegexMatches(html: String, pattern: String): List<String> =

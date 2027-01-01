@@ -61,6 +61,7 @@ class CameraRecorderStabilityTest {
         CameraRecordingService.onStopRequested = null
         CameraRecordingService.onServiceReady = null
         CameraRecordingService.onForegroundDenied = null
+        CameraRecordingService.attachedManager = null
     }
 
     @After
@@ -68,6 +69,7 @@ class CameraRecorderStabilityTest {
         CameraRecordingService.onStopRequested = null
         CameraRecordingService.onServiceReady = null
         CameraRecordingService.onForegroundDenied = null
+        CameraRecordingService.attachedManager = null
         db.close()
     }
 
@@ -108,6 +110,18 @@ class CameraRecorderStabilityTest {
             app.getString(R.string.camera_notif_paused),
             pausedNotif.extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString()
         )
+
+        val savingNotif = service.buildNotification(
+            isPaused = true,
+            elapsedMs = 30_000L,
+            resolutionLabel = "1080p",
+            isFinalizing = true
+        )
+        assertEquals(
+            app.getString(R.string.camera_notif_saving),
+            savingNotif.extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString()
+        )
+        assertEquals(0, savingNotif.actions?.size ?: 0)
 
         controller.destroy()
     }
@@ -322,5 +336,107 @@ class CameraRecorderStabilityTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("camera_grant_perm_btn").assertIsDisplayed()
+    }
+
+    @Test
+    fun `detachPreviewOnly and releaseAll preserve active background service recording`() {
+        assertTrue(CameraRecorderManager.shouldContinueRecordingOnDetach(isRecording = true, boundToBackgroundService = true))
+        assertFalse(CameraRecorderManager.shouldContinueRecordingOnDetach(isRecording = true, boundToBackgroundService = false))
+        assertFalse(CameraRecorderManager.shouldContinueRecordingOnDetach(isRecording = false, boundToBackgroundService = true))
+
+        val manager = CameraRecorderManager(app, null)
+        manager.setStateForTest(
+            isStarting = true,
+            boundToBackgroundService = true,
+            recordingState = RecordingState.RECORDING
+        )
+        CameraRecordingService.attachedManager = manager
+
+        manager.detachPreviewOnly()
+        assertTrue("Background recording must stay active on preview detach/screen off", manager.isBackgroundRecordingActive)
+        assertEquals(RecordingState.RECORDING, manager.recordingState)
+        assertTrue(CameraRecordingService.attachedManager === manager)
+
+        manager.releaseAll(stopBackgroundRecording = false)
+        assertTrue("Background recording must stay active when stopBackgroundRecording=false", manager.isBackgroundRecordingActive)
+
+        manager.releaseAll(stopBackgroundRecording = true)
+        assertNull("Explicit releaseAll must detach service manager", CameraRecordingService.attachedManager)
+    }
+
+    @Test
+    fun `CameraViewModel preserves active background recording when screen closes or locks`() {
+        val existingManager = CameraRecorderManager(app, null).apply {
+            setStateForTest(
+                isStarting = true,
+                boundToBackgroundService = true,
+                recordingState = RecordingState.RECORDING
+            )
+        }
+        CameraRecordingService.attachedManager = existingManager
+
+        val vm = CameraViewModel(
+            app = app,
+            appDao = db.appDao(),
+            onRecordingSavedToLibrary = {}
+        )
+        assertTrue(vm.manager === existingManager)
+        assertTrue(vm.uiState.value.isBackgroundActive)
+        assertEquals(RecordingState.RECORDING, vm.uiState.value.recordingState)
+
+        vm.lockCameraAccess()
+        assertTrue(vm.manager.isBackgroundRecordingActive)
+        assertTrue(vm.uiState.value.isBackgroundActive)
+
+        vm.closeCameraScreen()
+        assertFalse(vm.uiState.value.isScreenOpen)
+        assertTrue(vm.manager.isBackgroundRecordingActive)
+        assertTrue(vm.uiState.value.isBackgroundActive)
+        assertEquals(RecordingState.RECORDING, vm.uiState.value.recordingState)
+    }
+
+    @Test
+    fun `CameraRecorderScreen shows background and screen-off ready chip while recording`() {
+        composeTestRule.setContent {
+            WaqasPlayerTheme {
+                CameraRecorderScreen(
+                    uiState = CameraUiState(
+                        hasCameraPermission = true,
+                        isUnlocked = true,
+                        isScreenOpen = true,
+                        isBackgroundActive = true,
+                        recordingState = RecordingState.RECORDING,
+                        elapsedMs = 5_000L
+                    ),
+                    recordings = emptyList(),
+                    onClose = {},
+                    onRequestPermissions = {},
+                    onAttachPreview = { _, _ -> },
+                    onPreviewStopped = {},
+                    onStartRecording = {},
+                    onPauseOrResume = {},
+                    onStopRecording = {},
+                    onCapturePhoto = {},
+                    onSwitchCamera = {},
+                    onToggleTorch = {},
+                    onToggleMic = {},
+                    onSetZoom = {},
+                    onSetResolution = {},
+                    onSetFps = {},
+                    onSetQualityLevel = {},
+                    onSetSaveLocation = {},
+                    onShowRecordings = {},
+                    onRefreshRecordings = {},
+                    onPlayRecording = {},
+                    onShareRecording = {},
+                    onToggleFavorite = {},
+                    onRenameRecording = { _, _ -> },
+                    onDeleteRecording = {},
+                    onClearMessages = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("camera_bg_recording_chip").assertIsDisplayed()
     }
 }

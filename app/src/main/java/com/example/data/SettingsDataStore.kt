@@ -49,7 +49,20 @@ class SettingsDataStore(private val context: Context) {
         val GESTURE_TWO_FINGER_SPEED = booleanPreferencesKey("gesture_two_finger_speed")
         val DOUBLE_TAP_SKIP_SECONDS = androidx.datastore.preferences.core.intPreferencesKey("double_tap_skip_seconds")
         val SEEK_PREVIEW_THUMBNAIL = booleanPreferencesKey("seek_preview_thumbnail")
+        val LAST_MUSIC_URI = stringPreferencesKey("last_music_uri")
+        val LAST_MUSIC_POS_MS = longPreferencesKey("last_music_pos_ms")
+        val LAST_MUSIC_QUEUE_URIS = stringPreferencesKey("last_music_queue_uris")
+        val MUSIC_SHUFFLE = booleanPreferencesKey("music_shuffle_enabled")
+        val MUSIC_REPEAT = stringPreferencesKey("music_repeat_mode")
     }
+
+    data class SavedMusicState(
+        val lastUri: String = "",
+        val lastPositionMs: Long = 0L,
+        val queueUris: List<String> = emptyList(),
+        val shuffleEnabled: Boolean = false,
+        val repeatMode: RepeatModeOption = RepeatModeOption.OFF
+    )
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
@@ -202,6 +215,49 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setUpdateRepo(repo: String) {
         context.dataStore.edit { it[Keys.UPDATE_REPO] = repo.trim() }
+    }
+
+    suspend fun getSavedMusicState(): SavedMusicState {
+        val prefs = context.dataStore.data.first()
+        val rawQueue = prefs[Keys.LAST_MUSIC_QUEUE_URIS].orEmpty()
+        val uris = if (rawQueue.isBlank()) emptyList() else rawQueue.split('\n').filter { it.isNotBlank() }
+        val repeat = runCatching {
+            RepeatModeOption.valueOf(prefs[Keys.MUSIC_REPEAT] ?: RepeatModeOption.OFF.name)
+        }.getOrDefault(RepeatModeOption.OFF)
+        return SavedMusicState(
+            lastUri = prefs[Keys.LAST_MUSIC_URI].orEmpty(),
+            lastPositionMs = (prefs[Keys.LAST_MUSIC_POS_MS] ?: 0L).coerceAtLeast(0L),
+            queueUris = uris,
+            shuffleEnabled = prefs[Keys.MUSIC_SHUFFLE] ?: false,
+            repeatMode = repeat
+        )
+    }
+
+    suspend fun saveMusicSession(
+        lastUri: String,
+        positionMs: Long,
+        queueUris: List<String>
+    ) {
+        context.dataStore.edit {
+            it[Keys.LAST_MUSIC_URI] = lastUri
+            it[Keys.LAST_MUSIC_POS_MS] = positionMs.coerceAtLeast(0L)
+            it[Keys.LAST_MUSIC_QUEUE_URIS] = queueUris.take(300).joinToString("\n")
+        }
+    }
+
+    suspend fun saveMusicPositionOnly(lastUri: String, positionMs: Long) {
+        context.dataStore.edit {
+            it[Keys.LAST_MUSIC_URI] = lastUri
+            it[Keys.LAST_MUSIC_POS_MS] = positionMs.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun setMusicShuffle(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.MUSIC_SHUFFLE] = enabled }
+    }
+
+    suspend fun setMusicRepeat(mode: RepeatModeOption) {
+        context.dataStore.edit { it[Keys.MUSIC_REPEAT] = mode.name }
     }
 
     suspend fun savePin(pin: String) {

@@ -11,7 +11,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -32,13 +34,19 @@ import kotlinx.coroutines.flow.asStateFlow
  * - Always displays a persistent, non-hidden notification titled "CAMERA RECORDING ACTIVE"
  *   (or "CAMERA RECORDING PAUSED") with a direct "Stop Recording" action button.
  * - Uses a valid monochrome vector smallIcon (Android 14/15/16 compliant).
+ * - Acts as the CameraX [LifecycleOwner] while recording so leaving the app or turning
+ *   the screen off does not pause/close the camera pipeline.
+ * - Keeps the service and partial wake lock alive until CameraX finishes finalizing the MP4,
+ *   with a safety timeout if no active recording finalizes.
  * - Never crashes if Android blocks FGS start or microphone FGS type: falls back cleanly
  *   and notifies [onForegroundDenied] so the caller can continue in foreground-only mode.
  */
 class CameraRecordingService : Service(), LifecycleOwner {
 
     private val lifecycleRegistry = LifecycleRegistry(this)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
+    private var stopFallbackRunnable: Runnable? = null
 
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
@@ -57,17 +65,43 @@ class CameraRecordingService : Service(), LifecycleOwner {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_RECORDING -> {
-                onStopRequested?.invoke()
-                releaseWakeLock()
-                stopForegroundCompat()
-                stopSelf()
+                val callback = onStopRequested
+                val manager = attachedManager
+                if (callback != null) {
+                    callback.invoke()
+                } else {
+                    manager?.stopRecording()
+                }
+                val stillFinalizing = manager?.isRecordingActive == true || manager?.isFinalizing == true
+                if (stillFinalizing) {
+                    // Keep foreground service and wake lock alive until VideoRecordEvent.Finalize completes
+                    val savingNotif = buildNotification(
+                        isPaused = true,
+                        elapsedMs = lastElapsedMs,
+                        resolutionLabel = lastResolutionLabel,
+                        isFinalizing = true
+                    )
+                    runCatching {
+                        val mgr = getSystemService(NotificationManager::class.java)
+                        mgr?.notify(NOTIF_ID, savingNotif)
+                    }
+                    scheduleStopSafetyTimeout()
+                } else {
+                    cancelStopSafetyTimeout()
+                    releaseWakeLock()
+                    stopForegroundCompat()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                cancelStopSafetyTimeout()
                 val isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, false)
                 val elapsedMs = intent.getLongExtra(EXTRA_ELAPSED_MS, 0L)
                 val withAudio = intent.getBooleanExtra(EXTRA_WITH_AUDIO, false)
                 val resolutionLabel = intent.getStringExtra(EXTRA_RESOLUTION).orEmpty()
+                lastElapsedMs = elapsedMs
+                lastResolutionLabel = resolutionLabel
                 val notification = buildNotification(isPaused, elapsedMs, resolutionLabel)
 
                 acquireWakeLock()
@@ -88,6 +122,8 @@ class CameraRecordingService : Service(), LifecycleOwner {
                 val isPaused = intent.getBooleanExtra(EXTRA_IS_PAUSED, false)
                 val elapsedMs = intent.getLongExtra(EXTRA_ELAPSED_MS, 0L)
                 val resolutionLabel = intent.getStringExtra(EXTRA_RESOLUTION).orEmpty()
+                lastElapsedMs = elapsedMs
+                lastResolutionLabel = resolutionLabel
                 val notification = buildNotification(isPaused, elapsedMs, resolutionLabel)
                 runCatching {
                     val mgr = getSystemService(NotificationManager::class.java)
@@ -100,7 +136,35 @@ class CameraRecordingService : Service(), LifecycleOwner {
         return START_NOT_STICKY
     }
 
+    private fun scheduleStopSafetyTimeout() {
+        cancelStopSafetyTimeout()
+        val runnable = Runnable {
+            Log.w(TAG, "Stop safety timeout reached; shutting down recording service")
+            attachedManager?.forceReleaseAfterServiceTimeout()
+            attachedManager = null
+            _isServiceRunning.value = false
+            releaseWakeLock()
+            stopForegroundCompat()
+            stopSelf()
+        }
+        stopFallbackRunnable = runnable
+        mainHandler.postDelayed(runnable, STOP_FINALIZE_TIMEOUT_MS)
+    }
+
+    private fun cancelStopSafetyTimeout() {
+        stopFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        stopFallbackRunnable = null
+    }
+
     override fun onDestroy() {
+        cancelStopSafetyTimeout()
+        val manager = attachedManager
+        if (manager != null && manager.isRecordingActive && !manager.isFinalizing) {
+            runCatching { manager.stopRecording() }
+        }
+        if (manager != null && !manager.isRecordingActive) {
+            attachedManager = null
+        }
         _isServiceRunning.value = false
         if (_activeService.value === this) {
             _activeService.value = null
@@ -271,7 +335,8 @@ class CameraRecordingService : Service(), LifecycleOwner {
     internal fun buildNotification(
         isPaused: Boolean,
         elapsedMs: Long,
-        resolutionLabel: String
+        resolutionLabel: String,
+        isFinalizing: Boolean = false
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -294,10 +359,10 @@ class CameraRecordingService : Service(), LifecycleOwner {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (isPaused) {
-            getString(R.string.camera_notif_paused)
-        } else {
-            getString(R.string.camera_notif_title)
+        val title = when {
+            isFinalizing -> getString(R.string.camera_notif_saving)
+            isPaused -> getString(R.string.camera_notif_paused)
+            else -> getString(R.string.camera_notif_title)
         }
         val details = buildString {
             append(formatDuration(elapsedMs))
@@ -309,7 +374,7 @@ class CameraRecordingService : Service(), LifecycleOwner {
             append(WAQAS_RECORDINGS_FOLDER)
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_camera)
             .setContentTitle(title)
             .setContentText(details)
@@ -322,12 +387,15 @@ class CameraRecordingService : Service(), LifecycleOwner {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(0, getString(R.string.camera_notif_stop), stopPi)
-            .build()
+        if (!isFinalizing) {
+            builder.addAction(0, getString(R.string.camera_notif_stop), stopPi)
+        }
+        return builder.build()
     }
 
     companion object {
         private const val TAG = "CameraRecordingService"
+        private const val STOP_FINALIZE_TIMEOUT_MS = 6_000L
         const val CHANNEL_ID = "waqas_camera_recording"
         const val NOTIF_ID = 49101
         const val ACTION_START = "com.example.camera.START"
@@ -345,6 +413,15 @@ class CameraRecordingService : Service(), LifecycleOwner {
 
         private val _isServiceRunning = MutableStateFlow(false)
         val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+
+        @Volatile
+        var attachedManager: CameraRecorderManager? = null
+
+        @Volatile
+        var lastElapsedMs: Long = 0L
+
+        @Volatile
+        var lastResolutionLabel: String = ""
 
         @Volatile
         var onStopRequested: (() -> Unit)? = null

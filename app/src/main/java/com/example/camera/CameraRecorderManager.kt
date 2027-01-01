@@ -59,13 +59,21 @@ import java.util.Locale
  *   already-bound Preview + VideoCapture session with zero black flash or double-open crash.
  * - Guards against concurrent/stale bind requests, duplicate start calls, duplicate LiveData
  *   observers, low storage, permission revocation, and dead surfaces.
- * - Gracefully stops and finalizes active recordings on screen stop / backgrounding so MP4
- *   files remain playable and Camera2 releases cleanly.
+ * - Binds active recordings to [CameraRecordingService] (a LifecycleOwner staying RESUMED)
+ *   so leaving the app or turning the screen off does not interrupt recording, while keeping
+ *   a foreground-only fallback that gracefully finalizes if Android denies the FGS.
  */
 class CameraRecorderManager(
     private val context: Context,
-    private val onStateUpdate: (CameraManagerCallback) -> Unit
+    private var stateListener: ((CameraManagerCallback) -> Unit)?
 ) {
+    private fun onStateUpdate(event: CameraManagerCallback) {
+        stateListener?.invoke(event)
+    }
+
+    fun setStateListener(listener: ((CameraManagerCallback) -> Unit)?) {
+        stateListener = listener
+    }
     sealed interface CameraManagerCallback {
         data class CapabilitiesUpdated(
             val supportedResolutions: List<VideoResolutionOption>,
@@ -107,6 +115,8 @@ class CameraRecorderManager(
     private var activeRecording: Recording? = null
     private var previewView: PreviewView? = null
     private var currentUiOwner: LifecycleOwner? = null
+    private var boundLifecycleOwner: LifecycleOwner? = null
+    private var isBoundToBackgroundService: Boolean = false
     private var cameraStateLiveData: LiveData<CameraState>? = null
     private var cameraStateObserver: Observer<CameraState>? = null
 
@@ -114,9 +124,11 @@ class CameraRecorderManager(
     private var isStartingRecording: Boolean = false
     private var isFinalizingRecording: Boolean = false
     private var isWaitingForProvider: Boolean = false
+    private var currentRecordingState: RecordingState = RecordingState.IDLE
     private var lastRecordingName: String = ""
     private var lastNotifiedSecond: Long = -1L
     private var lastRecordedDurationMs: Long = 0L
+    private var lastRecordedBytes: Long = 0L
 
     private var configLens = CameraLensOption.BACK
     private var configResolution = VideoResolutionOption.FHD_1080P
@@ -127,6 +139,24 @@ class CameraRecorderManager(
 
     val isRecordingActive: Boolean
         get() = activeRecording != null || isStartingRecording
+
+    val isFinalizing: Boolean
+        get() = isFinalizingRecording
+
+    val isBackgroundRecordingActive: Boolean
+        get() = isRecordingActive && isBoundToBackgroundService
+
+    val recordingState: RecordingState
+        get() = currentRecordingState
+
+    val lastElapsedMs: Long
+        get() = lastRecordedDurationMs
+
+    val lastBytesRecorded: Long
+        get() = lastRecordedBytes
+
+    val currentResolution: VideoResolutionOption
+        get() = configResolution
 
     fun attachPreview(
         owner: LifecycleOwner,
@@ -165,8 +195,11 @@ class CameraRecorderManager(
             return
         }
 
-        if (activeRecording != null) {
-            runCatching { preview?.surfaceProvider = view.surfaceProvider }
+        // If already actively recording (or preparing on the background service), just reattach preview surface
+        if (isRecordingActive) {
+            if (preview != null) {
+                runCatching { preview?.surfaceProvider = view.surfaceProvider }
+            }
             onStateUpdate(CameraManagerCallback.PreviewStateChanged(isInitializing = false))
             return
         }
@@ -243,9 +276,10 @@ class CameraRecorderManager(
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun bindCameraUseCases(owner: LifecycleOwner) {
+    private fun bindCameraUseCases(owner: LifecycleOwner, allowMissingPreviewView: Boolean = false) {
         val provider = cameraProvider ?: return
-        val targetView = previewView ?: return
+        val targetView = previewView
+        if (targetView == null && !allowMissingPreviewView) return
 
         if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             onStateUpdate(CameraManagerCallback.PreviewStateChanged(isInitializing = false))
@@ -290,6 +324,8 @@ class CameraRecorderManager(
         preview = null
         videoCapture = null
         imageCapture = null
+        boundLifecycleOwner = null
+        isBoundToBackgroundService = false
 
         // Query capabilities safely WITHOUT dummy bindToLifecycle()/unbindAll() calls
         val cameraInfo = runCatching { provider.getCameraInfo(selector) }.getOrNull()
@@ -369,7 +405,9 @@ class CameraRecorderManager(
                     val cam = provider.bindToLifecycle(owner, selector, plainPreview, plainVideo)
                     preview = plainPreview
                     videoCapture = plainVideo
-                    plainPreview.surfaceProvider = targetView.surfaceProvider
+                    if (targetView != null) {
+                        plainPreview.surfaceProvider = targetView.surfaceProvider
+                    }
                     cam
                 }.getOrElse { finalErr ->
                     Log.e(TAG, "All CameraX bind strategies failed", finalErr)
@@ -391,11 +429,15 @@ class CameraRecorderManager(
         preview = boundPreview
         videoCapture = boundVideo
         imageCapture = if (photoAvailable) builtImage else null
+        boundLifecycleOwner = owner
+        isBoundToBackgroundService = owner is CameraRecordingService
 
-        runCatching {
-            boundPreview.surfaceProvider = targetView.surfaceProvider
-        }.onFailure { err ->
-            Log.w(TAG, "Failed setting Preview surfaceProvider: ${err.message}")
+        if (targetView != null) {
+            runCatching {
+                boundPreview.surfaceProvider = targetView.surfaceProvider
+            }.onFailure { err ->
+                Log.w(TAG, "Failed setting Preview surfaceProvider: ${err.message}")
+            }
         }
 
         // Apply flash/torch safely
@@ -450,12 +492,13 @@ class CameraRecorderManager(
     }
 
     /**
-     * Starts recording directly on the currently bound VideoCapture use case without tearing
-     * down or re-opening Camera2. Safe on Android 14/15/16 whether or not the foreground
-     * notification service was permitted by the OS.
+     * Starts recording on the bound VideoCapture use case.
+     * When [serviceOwner] is provided (and started as a foreground service), rebinds CameraX
+     * onto the Service lifecycle so recording continues uninterrupted when leaving the app or
+     * turning the screen off. Falls back cleanly to foreground-only recording if rebinding fails.
      */
     @SuppressLint("MissingPermission")
-    fun startRecording(withAudio: Boolean) {
+    fun startRecording(withAudio: Boolean, serviceOwner: LifecycleOwner? = null) {
         if (activeRecording != null || isStartingRecording || isFinalizingRecording) return
 
         val hasCam = ContextCompat.checkSelfPermission(
@@ -476,6 +519,19 @@ class CameraRecorderManager(
             return
         }
 
+        if (serviceOwner != null && serviceOwner !== boundLifecycleOwner && cameraProvider != null) {
+            bindCameraUseCases(serviceOwner, allowMissingPreviewView = true)
+            if (videoCapture == null) {
+                val fallbackOwner = currentUiOwner
+                if (fallbackOwner != null && fallbackOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    bindCameraUseCases(fallbackOwner)
+                    onStateUpdate(
+                        CameraManagerCallback.CameraNotice("Background camera bind unavailable; recording in foreground mode.")
+                    )
+                }
+            }
+        }
+
         val capture = videoCapture ?: run {
             CameraRecordingService.stop(context)
             onStateUpdate(
@@ -489,7 +545,14 @@ class CameraRecorderManager(
         lastRecordingName = fileName
         lastNotifiedSecond = -1L
         lastRecordedDurationMs = 0L
+        lastRecordedBytes = 0L
         isStartingRecording = true
+        currentRecordingState = RecordingState.PREPARING
+        if (isBoundToBackgroundService) {
+            CameraRecordingService.attachedManager = this
+            CameraRecordingService.lastElapsedMs = 0L
+            CameraRecordingService.lastResolutionLabel = configResolution.shortLabel
+        }
 
         val pending = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -548,6 +611,10 @@ class CameraRecorderManager(
         }.onFailure { err ->
             isStartingRecording = false
             activeRecording = null
+            currentRecordingState = RecordingState.IDLE
+            if (CameraRecordingService.attachedManager === this) {
+                CameraRecordingService.attachedManager = null
+            }
             CameraRecordingService.stop(context)
             Log.e(TAG, "Recording start failed", err)
             onStateUpdate(
@@ -563,6 +630,7 @@ class CameraRecorderManager(
             is VideoRecordEvent.Start -> {
                 isStartingRecording = false
                 isFinalizingRecording = false
+                currentRecordingState = RecordingState.RECORDING
                 onStateUpdate(
                     CameraManagerCallback.RecordingProgress(
                         state = RecordingState.RECORDING,
@@ -575,6 +643,8 @@ class CameraRecorderManager(
                 val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
                 val bytes = event.recordingStats.numBytesRecorded
                 lastRecordedDurationMs = ms
+                lastRecordedBytes = bytes
+                currentRecordingState = RecordingState.RECORDING
                 onStateUpdate(
                     CameraManagerCallback.RecordingProgress(
                         state = RecordingState.RECORDING,
@@ -597,6 +667,8 @@ class CameraRecorderManager(
                 val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
                 val bytes = event.recordingStats.numBytesRecorded
                 lastRecordedDurationMs = ms
+                lastRecordedBytes = bytes
+                currentRecordingState = RecordingState.PAUSED
                 onStateUpdate(
                     CameraManagerCallback.RecordingProgress(
                         state = RecordingState.PAUSED,
@@ -615,6 +687,8 @@ class CameraRecorderManager(
                 val ms = event.recordingStats.recordedDurationNanos / 1_000_000L
                 val bytes = event.recordingStats.numBytesRecorded
                 lastRecordedDurationMs = ms
+                lastRecordedBytes = bytes
+                currentRecordingState = RecordingState.RECORDING
                 onStateUpdate(
                     CameraManagerCallback.RecordingProgress(
                         state = RecordingState.RECORDING,
@@ -633,6 +707,8 @@ class CameraRecorderManager(
                 isStartingRecording = false
                 isFinalizingRecording = false
                 activeRecording = null
+                currentRecordingState = RecordingState.IDLE
+                lastRecordedBytes = 0L
                 val outputUri = event.outputResults.outputUri.takeIf { it != Uri.EMPTY }
                 val hasError = event.hasError()
                 val errMsg = if (hasError) {
@@ -651,7 +727,19 @@ class CameraRecorderManager(
                     }
                 }
 
+                if (CameraRecordingService.attachedManager === this) {
+                    CameraRecordingService.attachedManager = null
+                }
                 CameraRecordingService.stop(context)
+
+                // Release hardware if UI is gone/stopped; otherwise hand CameraX lifecycle back to UI
+                val uiOwner = currentUiOwner
+                if (uiOwner == null || !uiOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    unbindAndClear()
+                } else if (isBoundToBackgroundService && cameraProvider != null && previewView != null) {
+                    bindCameraUseCases(uiOwner)
+                }
+
                 onStateUpdate(
                     CameraManagerCallback.RecordingFinalized(
                         savedUri = outputUri,
@@ -682,16 +770,21 @@ class CameraRecorderManager(
         val rec = activeRecording ?: run {
             isStartingRecording = false
             isFinalizingRecording = false
+            currentRecordingState = RecordingState.IDLE
+            if (CameraRecordingService.attachedManager === this) {
+                CameraRecordingService.attachedManager = null
+            }
             CameraRecordingService.stop(context)
             return
         }
         if (isFinalizingRecording) return
         isFinalizingRecording = true
+        currentRecordingState = RecordingState.FINALIZING
         onStateUpdate(
             CameraManagerCallback.RecordingProgress(
                 state = RecordingState.FINALIZING,
                 elapsedMs = lastRecordedDurationMs,
-                recordedBytes = 0L
+                recordedBytes = lastRecordedBytes
             )
         )
         runCatching { rec.stop() }
@@ -699,6 +792,10 @@ class CameraRecorderManager(
                 isFinalizingRecording = false
                 isStartingRecording = false
                 activeRecording = null
+                currentRecordingState = RecordingState.IDLE
+                if (CameraRecordingService.attachedManager === this) {
+                    CameraRecordingService.attachedManager = null
+                }
                 CameraRecordingService.stop(context)
                 onStateUpdate(
                     CameraManagerCallback.CameraError("Error stopping recording: ${err.message ?: "error"}")
@@ -785,12 +882,22 @@ class CameraRecorderManager(
     }
 
     /**
-     * Called when the camera screen stops or moves to background.
-     * Finalizes any active recording cleanly so the MP4 stays playable, then releases Camera2.
+     * Called when the camera screen stops, closes, or the screen turns off.
+     * - When recording is bound to [CameraRecordingService], only detaches the screen preview
+     *   surface so recording keeps running seamlessly in the background and with the screen off.
+     * - When running in foreground-only fallback (no active service), finalizes the recording
+     *   cleanly so the MP4 stays playable, then releases Camera2.
      */
     fun detachPreviewOnly() {
         bindGeneration++
         isWaitingForProvider = false
+        if (shouldContinueRecordingOnDetach(isRecordingActive, isBoundToBackgroundService)) {
+            runCatching { preview?.surfaceProvider = null }
+            previewView = null
+            currentUiOwner = null
+            onStateUpdate(CameraManagerCallback.PreviewStateChanged(isInitializing = false))
+            return
+        }
         if (activeRecording != null && !isFinalizingRecording) {
             onStateUpdate(
                 CameraManagerCallback.CameraNotice("Recording saved because the camera screen closed.")
@@ -809,15 +916,40 @@ class CameraRecorderManager(
         }
     }
 
-    fun releaseAll() {
+    fun releaseAll(stopBackgroundRecording: Boolean = true) {
         bindGeneration++
         isWaitingForProvider = false
+        if (!stopBackgroundRecording && isBackgroundRecordingActive) {
+            detachPreviewOnly()
+            return
+        }
         if (activeRecording != null && !isFinalizingRecording) {
             stopRecording()
+        }
+        if (CameraRecordingService.attachedManager === this) {
+            CameraRecordingService.attachedManager = null
         }
         unbindAndClear()
         currentUiOwner = null
         previewView = null
+    }
+
+    internal fun forceReleaseAfterServiceTimeout() {
+        isStartingRecording = false
+        isFinalizingRecording = false
+        activeRecording = null
+        currentRecordingState = RecordingState.IDLE
+        unbindAndClear()
+    }
+
+    internal fun setStateForTest(
+        isStarting: Boolean = false,
+        boundToBackgroundService: Boolean = false,
+        recordingState: RecordingState = RecordingState.IDLE
+    ) {
+        isStartingRecording = isStarting
+        isBoundToBackgroundService = boundToBackgroundService
+        currentRecordingState = recordingState
     }
 
     private fun unbindAndClear() {
@@ -828,6 +960,8 @@ class CameraRecorderManager(
         preview = null
         videoCapture = null
         imageCapture = null
+        boundLifecycleOwner = null
+        isBoundToBackgroundService = false
         onStateUpdate(CameraManagerCallback.PreviewStateChanged(isInitializing = false))
     }
 
@@ -842,6 +976,11 @@ class CameraRecorderManager(
     companion object {
         private const val TAG = "CameraRecorderManager"
         const val MIN_FREE_STORAGE_BYTES = 25L * 1024L * 1024L // 25 MB
+
+        internal fun shouldContinueRecordingOnDetach(
+            isRecording: Boolean,
+            boundToBackgroundService: Boolean
+        ): Boolean = isRecording && boundToBackgroundService
 
         internal fun resolveSupportedResolutions(rawQualities: List<Quality>): List<VideoResolutionOption> {
             return VideoResolutionOption.entries.filter { option ->

@@ -239,13 +239,14 @@
     <string name="camera_subtitle">HD / 4K · Offline</string>
     <string name="camera_notif_title">CAMERA RECORDING ACTIVE</string>
     <string name="camera_notif_paused">CAMERA RECORDING PAUSED</string>
+    <string name="camera_notif_saving">SAVING VIDEO RECORDING…</string>
     <string name="camera_notif_stop">Stop Recording</string>
     <string name="camera_perm_title">Camera &amp; Microphone Access</string>
     <string name="camera_perm_desc">WAQAS VIDEO PLAYER needs camera access to record videos and capture photos, microphone access to record audio with your videos (optional), and notifications to display a visible CAMERA RECORDING ACTIVE indicator while recording. Recordings stay strictly on your device in Movies/WAQAS VIDEO RECORDINGS and are never uploaded.</string>
     <string name="camera_grant_perm">Allow Camera Access</string>
     <string name="camera_recordings_title">My Recordings</string>
     <string name="camera_no_recordings">No recorded videos yet in WAQAS VIDEO RECORDINGS.</string>
-    <string name="camera_bg_note">You must tap Record manually to start. If you press Home while recording, Android may allow recording to continue with a persistent CAMERA RECORDING ACTIVE notification and Stop Recording button. Screen-off recording depends on device manufacturer and Android OS policies and may stop automatically if the OS revokes camera access.</string>
+    <string name="camera_bg_note">Tap Record to start. Recording continues when you leave the app or turn the screen off, with a persistent CAMERA RECORDING ACTIVE notification and Stop Recording button. On some phones, disable battery optimization for WAQAS VIDEO PLAYER if Android stops background recording.</string>
 
     <!-- In-App Updates -->
     <string name="settings_updates_section">App Updates</string>

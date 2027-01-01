@@ -44,7 +44,7 @@ class CameraViewModel(
     private var pendingStartWithAudio = false
     private var pendingStartInFlight = false
 
-    val manager: CameraRecorderManager = CameraRecorderManager(app) { event ->
+    private val managerListener: (CameraRecorderManager.CameraManagerCallback) -> Unit = { event ->
         when (event) {
             is CameraRecorderManager.CameraManagerCallback.CapabilitiesUpdated -> {
                 _uiState.update {
@@ -74,7 +74,8 @@ class CameraViewModel(
                     it.copy(
                         recordingState = event.state,
                         elapsedMs = event.elapsedMs,
-                        recordedBytes = event.recordedBytes
+                        recordedBytes = event.recordedBytes,
+                        isBackgroundActive = manager.isBackgroundRecordingActive
                     )
                 }
             }
@@ -120,6 +121,7 @@ class CameraViewModel(
                     it.copy(
                         recordingState = if (it.recordingState == RecordingState.PREPARING) RecordingState.IDLE else it.recordingState,
                         isInitializingPreview = false,
+                        isBackgroundActive = manager.isBackgroundRecordingActive,
                         errorMessage = event.message
                     )
                 }
@@ -127,14 +129,30 @@ class CameraViewModel(
         }
     }
 
+    val manager: CameraRecorderManager = CameraRecordingService.attachedManager
+        ?.takeIf { it.isBackgroundRecordingActive }
+        ?.also { existing -> existing.setStateListener(managerListener) }
+        ?: CameraRecorderManager(app, managerListener)
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             _ownerAuthState.value = ownerAuthManager.loadState()
         }
+        if (manager.isBackgroundRecordingActive) {
+            _uiState.update {
+                it.copy(
+                    recordingState = manager.recordingState,
+                    elapsedMs = manager.lastElapsedMs,
+                    recordedBytes = manager.lastBytesRecorded,
+                    selectedResolution = manager.currentResolution,
+                    isBackgroundActive = true
+                )
+            }
+        }
         CameraRecordingService.onStopRequested = {
             stopRecordingFromNotification()
         }
-        CameraRecordingService.onServiceReady = { _, audioAllowed ->
+        CameraRecordingService.onServiceReady = { service, audioAllowed ->
             if (pendingStartInFlight) {
                 pendingStartInFlight = false
                 if (pendingStartWithAudio && !audioAllowed) {
@@ -142,16 +160,25 @@ class CameraViewModel(
                         it.copy(noticeMessage = "Recording video without audio (Android restricted microphone service).")
                     }
                 }
-                manager.startRecording(withAudio = pendingStartWithAudio && audioAllowed)
+                manager.startRecording(
+                    withAudio = pendingStartWithAudio && audioAllowed,
+                    serviceOwner = service
+                )
+                _uiState.update {
+                    it.copy(isBackgroundActive = manager.isBackgroundRecordingActive)
+                }
             }
         }
         CameraRecordingService.onForegroundDenied = { reason ->
             if (pendingStartInFlight) {
                 pendingStartInFlight = false
                 _uiState.update {
-                    it.copy(noticeMessage = "Recording in foreground mode ($reason)")
+                    it.copy(
+                        isBackgroundActive = false,
+                        noticeMessage = "Recording in foreground mode ($reason)"
+                    )
                 }
-                manager.startRecording(withAudio = pendingStartWithAudio)
+                manager.startRecording(withAudio = pendingStartWithAudio, serviceOwner = null)
             }
         }
     }
@@ -175,12 +202,16 @@ class CameraViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             _ownerAuthState.value = ownerAuthManager.loadState()
         }
+        val bgRecording = manager.isBackgroundRecordingActive
         _uiState.update {
             it.copy(
                 isScreenOpen = true,
                 isUnlocked = false,
                 isShowingRecordings = false,
-                isBackgroundActive = false,
+                isBackgroundActive = bgRecording,
+                recordingState = if (bgRecording) manager.recordingState else it.recordingState,
+                elapsedMs = if (bgRecording) manager.lastElapsedMs else it.elapsedMs,
+                recordedBytes = if (bgRecording) manager.lastBytesRecorded else it.recordedBytes,
                 isPreviewStreaming = false,
                 errorMessage = null
             )
@@ -206,10 +237,12 @@ class CameraViewModel(
 
     fun lockCameraAccess() {
         pendingStartInFlight = false
+        val bgRecording = manager.isBackgroundRecordingActive
         _uiState.update {
             it.copy(
                 isUnlocked = false,
                 isShowingRecordings = false,
+                isBackgroundActive = bgRecording,
                 isPreviewStreaming = false,
                 isInitializingPreview = false
             )
@@ -222,16 +255,32 @@ class CameraViewModel(
 
     fun closeCameraScreen() {
         pendingStartInFlight = false
-        manager.releaseAll()
+        val keepRecordingInBackground = manager.isBackgroundRecordingActive
+        if (keepRecordingInBackground) {
+            manager.detachPreviewOnly()
+        } else {
+            manager.releaseAll()
+        }
         _uiState.update {
             it.copy(
                 isScreenOpen = false,
                 isUnlocked = false,
                 isShowingRecordings = false,
-                isBackgroundActive = false,
+                isBackgroundActive = keepRecordingInBackground,
                 isPreviewStreaming = false,
                 isInitializingPreview = false,
-                recordingState = if (it.recordingState == RecordingState.PREPARING) RecordingState.IDLE else it.recordingState
+                recordingState = if (keepRecordingInBackground) {
+                    manager.recordingState
+                } else if (it.recordingState == RecordingState.PREPARING) {
+                    RecordingState.IDLE
+                } else {
+                    it.recordingState
+                },
+                noticeMessage = if (keepRecordingInBackground) {
+                    "Recording continues in background. Tap Stop in the notification to save."
+                } else {
+                    it.noticeMessage
+                }
             )
         }
     }
@@ -261,7 +310,13 @@ class CameraViewModel(
     }
 
     fun onPreviewStopped() {
-        _uiState.update { it.copy(isPreviewStreaming = false, isInitializingPreview = false) }
+        _uiState.update {
+            it.copy(
+                isPreviewStreaming = false,
+                isInitializingPreview = false,
+                isBackgroundActive = manager.isBackgroundRecordingActive
+            )
+        }
         manager.detachPreviewOnly()
     }
 
@@ -470,10 +525,19 @@ class CameraViewModel(
     override fun onCleared() {
         super.onCleared()
         pendingStartInFlight = false
-        CameraRecordingService.onStopRequested = null
         CameraRecordingService.onServiceReady = null
         CameraRecordingService.onForegroundDenied = null
-        manager.releaseAll()
+        if (manager.isBackgroundRecordingActive) {
+            // Keep background/screen-off recording running in CameraRecordingService even if MainActivity exits
+            manager.setStateListener(null)
+            manager.detachPreviewOnly()
+            CameraRecordingService.attachedManager = manager
+            val activeMgr = manager
+            CameraRecordingService.onStopRequested = { activeMgr.stopRecording() }
+        } else {
+            CameraRecordingService.onStopRequested = null
+            manager.releaseAll()
+        }
     }
 
     class Factory(

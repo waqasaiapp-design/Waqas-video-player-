@@ -337,7 +337,10 @@ fun VideoPlayerScreen(
 
         // Video Render Surface (Media3 PlayerView or LibVLC VLCVideoLayout)
         if (playerState.activeEngine == PlaybackEngine.MEDIA3) {
-            val exoPlayer = remember(playerState.activeEngine) { controller.getActiveExoPlayer() }
+            val exoPlayer by controller.activeExoPlayer.collectAsStateWithLifecycle()
+            LaunchedEffect(playerState.activeEngine) {
+                controller.ensureMediaSessionConnected()
+            }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -351,7 +354,9 @@ fun VideoPlayerScreen(
                     }
                 },
                 update = { pv ->
-                    pv.player = exoPlayer
+                    if (pv.player !== exoPlayer) {
+                        pv.player = exoPlayer
+                    }
                     controller.attachExoPlayerView(pv)
                     pv.resizeMode = when (playerState.aspectRatio) {
                         AspectRatioMode.FIT, AspectRatioMode.ORIGINAL -> AspectRatioFrameLayout.RESIZE_MODE_FIT

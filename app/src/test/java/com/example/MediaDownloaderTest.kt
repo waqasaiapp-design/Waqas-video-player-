@@ -297,4 +297,21 @@ class MediaDownloaderTest {
         assertFalse(videos.first().headers.containsKey("Referer"))
         assertTrue(parsed.items.any { it.kind == MediaKind.AUDIO })
     }
+
+    @Test
+    fun cookieAndDashHelpers_extractHighestQualityVideoFromEscapedManifest() {
+        val merged = MediaUrlResolver.mergeCookies("csrftoken=old; sessionid=abc", "csrftoken=new; mid=xyz")
+        assertEquals("new", MediaUrlResolver.extractCookieValue(merged, "csrftoken"))
+        assertEquals("abc", MediaUrlResolver.extractCookieValue(merged, "sessionid"))
+        assertEquals("xyz", MediaUrlResolver.extractCookieValue(merged, "mid"))
+
+        val escapedDash = """
+            "video_dash_manifest":"\u003CMPD\u003E\u003CAdaptationSet contentType=\"audio\"\u003E\u003CRepresentation bandwidth=\"128000\"\u003E\u003CBaseURL\u003Ehttps:\/\/cdn.example.com\/audio.mp4\u003C\/BaseURL\u003E\u003C\/Representation\u003E\u003C\/AdaptationSet\u003E\u003CAdaptationSet contentType=\"video\"\u003E\u003CRepresentation height=\"480\" bandwidth=\"500000\"\u003E\u003CBaseURL\u003Ehttps:\/\/cdn.example.com\/sd.mp4?a=1\u0026b=2\u003C\/BaseURL\u003E\u003C\/Representation\u003E\u003CRepresentation height=\"1080\" bandwidth=\"2500000\"\u003E\u003CBaseURL\u003Ehttps:\/\/cdn.example.com\/hd.mp4?a=1\u0026b=2\u003C\/BaseURL\u003E\u003C\/Representation\u003E\u003C\/AdaptationSet\u003E\u003C\/MPD\u003E"
+        """.trimIndent()
+
+        val urls = MediaUrlResolver.extractDashVideoUrls(escapedDash)
+        assertEquals(2, urls.size)
+        assertEquals("https://cdn.example.com/hd.mp4?a=1&b=2", urls.first())
+        assertEquals("https://cdn.example.com/sd.mp4?a=1&b=2", urls.last())
+    }
 }

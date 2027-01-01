@@ -422,6 +422,40 @@ fun CameraRecorderScreen(
                 }
             }
 
+            if (uiState.isBackgroundActive && (
+                    uiState.recordingState == RecordingState.RECORDING ||
+                        uiState.recordingState == RecordingState.PAUSED
+                    )
+            ) {
+                Surface(
+                    color = Color(0x990F172A),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Color(0x6600D4FF)),
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 4.dp)
+                        .testTag("camera_bg_recording_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = Color(0xFF00D4FF),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Background & Screen-Off Ready",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
             // Live Notice / Error Banner (when preview is streaming)
             val bannerMsg = if (uiState.isPreviewStreaming) {
                 uiState.errorMessage ?: uiState.noticeMessage

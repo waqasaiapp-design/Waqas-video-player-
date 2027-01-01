@@ -21,7 +21,9 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import android.content.Intent
 import androidx.media3.session.MediaController
+import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
 import com.example.data.AppSettings
@@ -67,6 +69,9 @@ class PlaybackController(
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
+    private val _activeExoPlayer = MutableStateFlow<ExoPlayer?>(PlaybackService.activePlayer)
+    val activeExoPlayer: StateFlow<ExoPlayer?> = _activeExoPlayer.asStateFlow()
+
     private var localFallbackExoPlayer: ExoPlayer? = null
     private var mediaController: MediaController? = null
     private var attachedExoListener: Player? = null
@@ -83,6 +88,18 @@ class PlaybackController(
         val forceSoftware: Boolean
     )
     private var pendingVlcStart: PendingVlcStart? = null
+
+    private data class PendingExoStart(
+        val item: MediaItemModel,
+        val queue: List<MediaItemModel>,
+        val startPosMs: Long,
+        val isAudioOnly: Boolean
+    )
+    private var pendingExoStart: PendingExoStart? = null
+    private var pendingExoFallbackRunnable: Runnable? = null
+    private var artworkJob: Job? = null
+    private var lastSavedQueueKey: String = ""
+    private var restoredLastSessionOnce: Boolean = false
 
     private var externalCues: List<SubtitleCue> = emptyList()
     private var currentSettings: AppSettings = AppSettings()
@@ -198,13 +215,66 @@ class PlaybackController(
                     refreshExoTracks()
                 }
                 Player.STATE_ENDED -> {
+                    val p = getActiveExoPlayerIfReady()
+                    val queueManagedByExo = _uiState.value.isAudioOnlyMode && (p?.mediaItemCount ?: 0) > 1
                     _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
                     saveCurrentPosition(resetIfFinished = true)
-                    playNext(autoAdvance = true)
+                    if (!queueManagedByExo) {
+                        playNext(autoAdvance = true)
+                    }
                 }
                 Player.STATE_IDLE -> {
                     _uiState.update { it.copy(isBuffering = false) }
                 }
+            }
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (_uiState.value.activeEngine != PlaybackEngine.MEDIA3) return
+            if (mediaItem == null) return
+            val state = _uiState.value
+            val p = PlaybackService.activePlayer ?: localFallbackExoPlayer
+            val idxFromPlayer = p?.currentMediaItemIndex ?: -1
+            val matchedIndex = state.queue.indexOfFirst { it.uriString == mediaItem.mediaId }
+                .takeIf { it >= 0 }
+                ?: if (idxFromPlayer in state.queue.indices) idxFromPlayer else return
+            val matchedItem = state.queue[matchedIndex]
+            if (state.currentItem?.uriString == matchedItem.uriString && state.currentIndex == matchedIndex) {
+                return
+            }
+            val dur = p?.duration?.takeIf { it > 0L } ?: matchedItem.durationMs
+            val pos = p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            _uiState.update {
+                it.copy(
+                    currentItem = matchedItem,
+                    currentIndex = matchedIndex,
+                    positionMs = pos,
+                    durationMs = dur,
+                    isBuffering = false,
+                    errorMessage = null
+                )
+            }
+            scope.launch {
+                repository.markPlayed(matchedItem)
+                saveMusicSessionInternal(matchedItem, pos, state.queue)
+            }
+            if (state.isAudioOnlyMode) {
+                loadAndApplyArtwork(matchedItem, state.queue, matchedIndex)
+            }
+        }
+
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            if (_uiState.value.shuffleEnabled != shuffleModeEnabled) {
+                _uiState.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
+                scope.launch { settingsStore.setMusicShuffle(shuffleModeEnabled) }
+            }
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            val mapped = fromExoRepeatMode(repeatMode)
+            if (_uiState.value.repeatMode != mapped) {
+                _uiState.update { it.copy(repeatMode = mapped) }
+                scope.launch { settingsStore.setMusicRepeat(mapped) }
             }
         }
 
@@ -259,6 +329,46 @@ class PlaybackController(
 
     init {
         PlaybackService.stopCallback = { stopPlayback() }
+        PlaybackService.onServiceReady = { player ->
+            mainHandler.post {
+                attachExoListenerTo(player)
+                _activeExoPlayer.value = player
+                activePlayerViewRef?.get()?.let { pv ->
+                    if (pv.player !== player) pv.player = player
+                }
+                val s = _uiState.value
+                player.shuffleModeEnabled = s.shuffleEnabled
+                player.repeatMode = toExoRepeatMode(s.repeatMode)
+                pendingExoFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingExoFallbackRunnable = null
+                pendingExoStart?.let { pending ->
+                    pendingExoStart = null
+                    executeExoStart(
+                        player = player,
+                        item = pending.item,
+                        queue = pending.queue,
+                        startPosMs = pending.startPosMs,
+                        isAudioOnly = pending.isAudioOnly
+                    )
+                }
+            }
+        }
+        PlaybackService.onResumptionRequested = {
+            buildResumptionItems()
+        }
+        scope.launch {
+            val savedMusic = settingsStore.getSavedMusicState()
+            _uiState.update {
+                it.copy(
+                    shuffleEnabled = savedMusic.shuffleEnabled,
+                    repeatMode = savedMusic.repeatMode
+                )
+            }
+            PlaybackService.activePlayer?.let { p ->
+                p.shuffleModeEnabled = savedMusic.shuffleEnabled
+                p.repeatMode = toExoRepeatMode(savedMusic.repeatMode)
+            }
+        }
         scope.launch {
             settingsStore.settingsFlow.collect { settings ->
                 currentSettings = settings
@@ -286,6 +396,26 @@ class PlaybackController(
                     runCatching {
                         mediaController = controllerFuture.get()
                         attachExoListenerIfNeeded()
+                        PlaybackService.activePlayer?.let { player ->
+                            _activeExoPlayer.value = player
+                            activePlayerViewRef?.get()?.let { pv ->
+                                if (pv.player !== player) pv.player = player
+                            }
+                            pendingExoFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                            pendingExoFallbackRunnable = null
+                            pendingExoStart?.let { pending ->
+                                pendingExoStart = null
+                                executeExoStart(
+                                    player = player,
+                                    item = pending.item,
+                                    queue = pending.queue,
+                                    startPosMs = pending.startPosMs,
+                                    isAudioOnly = pending.isAudioOnly
+                                )
+                            }
+                        }
+                    }.onFailure { err ->
+                        Log.w(TAG, "MediaController connect failed: ${err.message}")
                     }
                 },
                 ContextCompat.getMainExecutor(context)
@@ -295,19 +425,69 @@ class PlaybackController(
         }
     }
 
+    fun ensureMediaSessionConnected() {
+        val current = PlaybackService.activePlayer ?: localFallbackExoPlayer
+        if (current != null && _activeExoPlayer.value !== current) {
+            _activeExoPlayer.value = current
+        }
+        connectMediaSession()
+    }
+
+    private fun getActiveExoPlayerIfReady(): ExoPlayer? {
+        return PlaybackService.activePlayer ?: localFallbackExoPlayer
+    }
+
+    private fun attachExoListenerTo(player: Player) {
+        if (attachedExoListener !== player) {
+            attachedExoListener?.removeListener(exoListener)
+            player.addListener(exoListener)
+            attachedExoListener = player
+        }
+    }
+
     fun attachExoPlayerView(playerView: PlayerView?) {
         activePlayerViewRef = playerView?.let { WeakReference(it) }
+        if (playerView != null) {
+            val current = PlaybackService.activePlayer ?: localFallbackExoPlayer
+            if (current != null) {
+                if (_activeExoPlayer.value !== current) {
+                    _activeExoPlayer.value = current
+                }
+                if (playerView.player !== current) {
+                    playerView.player = current
+                }
+            }
+            connectMediaSession()
+        }
     }
 
     fun getActiveExoPlayer(): ExoPlayer? {
         connectMediaSession()
         val servicePlayer = PlaybackService.activePlayer
         if (servicePlayer != null) {
-            if (attachedExoListener !== servicePlayer) {
-                attachedExoListener?.removeListener(exoListener)
-                servicePlayer.addListener(exoListener)
-                attachedExoListener = servicePlayer
+            attachExoListenerTo(servicePlayer)
+            // Release any stale fallback player so only the single service ExoPlayer runs
+            localFallbackExoPlayer?.let { local ->
+                local.stop()
+                local.clearMediaItems()
+                local.release()
+                localFallbackExoPlayer = null
             }
+            if (_activeExoPlayer.value !== servicePlayer) {
+                _activeExoPlayer.value = servicePlayer
+            }
+            activePlayerViewRef?.get()?.let { pv ->
+                if (pv.player !== servicePlayer) pv.player = servicePlayer
+            }
+            return servicePlayer
+        }
+        return localFallbackExoPlayer
+    }
+
+    private fun getOrCreateFallbackExoPlayer(): ExoPlayer {
+        val servicePlayer = PlaybackService.activePlayer
+        if (servicePlayer != null) {
+            attachExoListenerTo(servicePlayer)
             return servicePlayer
         }
         if (localFallbackExoPlayer == null) {
@@ -338,6 +518,12 @@ class PlaybackController(
             attachedExoListener?.removeListener(exoListener)
             fallback.addListener(exoListener)
             attachedExoListener = fallback
+        }
+        if (_activeExoPlayer.value !== fallback) {
+            _activeExoPlayer.value = fallback
+        }
+        activePlayerViewRef?.get()?.let { pv ->
+            if (pv.player !== fallback) pv.player = fallback
         }
         return fallback
     }
@@ -799,34 +985,35 @@ class PlaybackController(
             pendingVlcStart = null
             pendingVlcSeekMs = 0L
             stopVlcInternal()
-            val player = getActiveExoPlayer() ?: return
-            // Clear stale track overrides left over from the previous video
-            player.trackSelectionParameters = player.trackSelectionParameters
-                .buildUpon()
-                .clearOverrides()
-                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !_uiState.value.subtitlesEnabled)
-                .build()
-            logDiag("Attempt: Media3 ExoPlayer (decoder fallback ON, byte sniffer active)")
-            val metadata = MediaMetadata.Builder()
-                .setTitle(item.title)
-                .setArtist(item.artist.ifBlank { item.folderName })
-                .setAlbumTitle(item.album)
-                .setArtworkUri(item.albumArtUri?.let { Uri.parse(it) })
-                .build()
-            val safeMime = PlaybackFallbackPolicy.resolveMedia3MimeTypeOverride(engineItem.mimeType, engineItem.uri.scheme)
-            val mediaItem = MediaItem.Builder()
-                .setUri(engineItem.uri)
-                .setMediaId(item.uriString)
-                .setMimeType(safeMime)
-                .setMediaMetadata(metadata)
-                .build()
-            player.setMediaItem(mediaItem, startPosMs.coerceAtLeast(0L))
-            player.setPlaybackSpeed(_uiState.value.playbackSpeed)
-            player.prepare()
-            player.playWhenReady = true
-            _uiState.update { it.copy(isPlaying = true) }
+            val servicePlayer = PlaybackService.activePlayer
+            val audioOnly = _uiState.value.isAudioOnlyMode
+            val queueSnapshot = _uiState.value.queue.ifEmpty { listOf(item) }
+            if (servicePlayer != null) {
+                pendingExoStart = null
+                pendingExoFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingExoFallbackRunnable = null
+                executeExoStart(servicePlayer, item, queueSnapshot, startPosMs, audioOnly)
+            } else {
+                // Avoid creating a rogue second ExoPlayer; connect to PlaybackService and start immediately on ready
+                pendingExoStart = PendingExoStart(item, queueSnapshot, startPosMs, audioOnly)
+                connectMediaSession()
+                pendingExoFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                val fallbackRunnable = Runnable {
+                    if (currentGen != playbackGeneration) return@Runnable
+                    val stillPending = pendingExoStart ?: return@Runnable
+                    pendingExoStart = null
+                    val target = PlaybackService.activePlayer ?: getOrCreateFallbackExoPlayer()
+                    executeExoStart(
+                        player = target,
+                        item = stillPending.item,
+                        queue = stillPending.queue,
+                        startPosMs = stillPending.startPosMs,
+                        isAudioOnly = stillPending.isAudioOnly
+                    )
+                }
+                pendingExoFallbackRunnable = fallbackRunnable
+                mainHandler.postDelayed(fallbackRunnable, 1_500L)
+            }
         } else {
             stopExoInternal(releaseLocal = true)
             if (forceSoftware) triedVlcSw = true else triedVlcHw = true
@@ -1079,9 +1266,13 @@ class PlaybackController(
 
     fun togglePlayPause() {
         val state = _uiState.value
-        if (state.currentItem == null) return
+        val item = state.currentItem ?: return
         if (state.activeEngine == PlaybackEngine.MEDIA3) {
-            val player = getActiveExoPlayer() ?: return
+            val player = getActiveExoPlayer()
+            if (player == null || player.mediaItemCount == 0) {
+                startItemWithEngine(item, PlaybackEngine.MEDIA3, state.positionMs)
+                return
+            }
             if (player.isPlaying) {
                 player.pause()
                 saveCurrentPosition()
@@ -1101,7 +1292,7 @@ class PlaybackController(
 
     fun pause() {
         if (_uiState.value.activeEngine == PlaybackEngine.MEDIA3) {
-            getActiveExoPlayer()?.pause()
+            getActiveExoPlayerIfReady()?.pause()
         } else {
             vlcPlayer?.pause()
         }
@@ -1109,8 +1300,15 @@ class PlaybackController(
     }
 
     fun resume() {
-        if (_uiState.value.activeEngine == PlaybackEngine.MEDIA3) {
-            getActiveExoPlayer()?.play()
+        val state = _uiState.value
+        val item = state.currentItem ?: return
+        if (state.activeEngine == PlaybackEngine.MEDIA3) {
+            val player = getActiveExoPlayer()
+            if (player == null || player.mediaItemCount == 0) {
+                startItemWithEngine(item, PlaybackEngine.MEDIA3, state.positionMs)
+            } else {
+                player.play()
+            }
         } else {
             vlcPlayer?.play()
         }
@@ -1312,18 +1510,25 @@ class PlaybackController(
     }
 
     fun toggleShuffle() {
-        _uiState.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        val next = !_uiState.value.shuffleEnabled
+        _uiState.update { it.copy(shuffleEnabled = next) }
+        if (_uiState.value.activeEngine == PlaybackEngine.MEDIA3) {
+            getActiveExoPlayerIfReady()?.shuffleModeEnabled = next
+        }
+        scope.launch { settingsStore.setMusicShuffle(next) }
     }
 
     fun cycleRepeatMode() {
-        _uiState.update { state ->
-            val next = when (state.repeatMode) {
-                RepeatModeOption.OFF -> RepeatModeOption.ALL
-                RepeatModeOption.ALL -> RepeatModeOption.ONE
-                RepeatModeOption.ONE -> RepeatModeOption.OFF
-            }
-            state.copy(repeatMode = next)
+        val next = when (_uiState.value.repeatMode) {
+            RepeatModeOption.OFF -> RepeatModeOption.ALL
+            RepeatModeOption.ALL -> RepeatModeOption.ONE
+            RepeatModeOption.ONE -> RepeatModeOption.OFF
         }
+        _uiState.update { it.copy(repeatMode = next) }
+        if (_uiState.value.activeEngine == PlaybackEngine.MEDIA3) {
+            getActiveExoPlayerIfReady()?.repeatMode = toExoRepeatMode(next)
+        }
+        scope.launch { settingsStore.setMusicRepeat(next) }
     }
 
     fun openFullMusicPlayer() {
@@ -1338,6 +1543,7 @@ class PlaybackController(
         if (queue.isEmpty()) return
         val shuffled = queue.shuffled()
         _uiState.update { it.copy(shuffleEnabled = true) }
+        scope.launch { settingsStore.setMusicShuffle(true) }
         playItem(
             item = shuffled.first(),
             queue = shuffled,
@@ -1355,6 +1561,14 @@ class PlaybackController(
             seekTo(0L)
             resume()
             return
+        }
+
+        val exo = getActiveExoPlayerIfReady()
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && exo.mediaItemCount > 1) {
+            if (!autoAdvance || state.repeatMode == RepeatModeOption.ALL || exo.hasNextMediaItem() || state.shuffleEnabled) {
+                PlaybackService.jumpToNextTrack(exo)
+                return
+            }
         }
 
         val nextIndex = when {
@@ -1379,16 +1593,23 @@ class PlaybackController(
 
     fun playPrevious() {
         val state = _uiState.value
-        if (state.positionMs > 5_000L) {
-            seekTo(0L)
+        if (state.queue.isEmpty()) return
+
+        val exo = getActiveExoPlayerIfReady()
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && exo.mediaItemCount > 1) {
+            PlaybackService.jumpToPreviousTrack(exo)
             return
         }
-        val prevIndex = if (state.currentIndex - 1 in state.queue.indices) {
-            state.currentIndex - 1
-        } else if (state.queue.isNotEmpty() && state.repeatMode == RepeatModeOption.ALL) {
-            state.queue.lastIndex
-        } else {
-            -1
+
+        val prevIndex = when {
+            state.currentIndex - 1 in state.queue.indices -> state.currentIndex - 1
+            state.queue.size > 1 -> state.queue.lastIndex
+            else -> 0
+        }
+        if (prevIndex == state.currentIndex) {
+            seekTo(0L)
+            resume()
+            return
         }
         if (prevIndex in state.queue.indices) {
             playItem(
@@ -1401,43 +1622,64 @@ class PlaybackController(
     }
 
     fun addToQueue(item: MediaItemModel) {
-        _uiState.update { state ->
-            if (state.queue.any { it.uriString == item.uriString }) {
-                state.copy(statusNotice = "Already in queue")
-            } else {
-                state.copy(
-                    queue = state.queue + item,
-                    statusNotice = "Added to queue"
-                )
-            }
+        val state = _uiState.value
+        if (state.queue.any { it.uriString == item.uriString }) {
+            _uiState.update { it.copy(statusNotice = "Already in queue") }
+            return
+        }
+        val newQueue = state.queue + item
+        _uiState.update {
+            it.copy(
+                queue = newQueue,
+                statusNotice = "Added to queue"
+            )
+        }
+        val exo = getActiveExoPlayerIfReady()
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && exo.mediaItemCount > 0) {
+            exo.addMediaItem(buildMediaItem(item, MusicArtworkLoader.getCached(item.albumArtUri ?: item.uriString)))
+        }
+        state.currentItem?.let { current ->
+            scope.launch { saveMusicSessionInternal(current, state.positionMs, newQueue, forceQueue = true) }
         }
     }
 
     fun removeFromQueue(index: Int) {
-        _uiState.update { state ->
-            if (index !in state.queue.indices) return@update state
-            val mutable = state.queue.toMutableList()
-            mutable.removeAt(index)
-            val newIndex = when {
-                mutable.isEmpty() -> -1
-                index < state.currentIndex -> state.currentIndex - 1
-                index == state.currentIndex -> state.currentIndex.coerceAtMost(mutable.lastIndex)
-                else -> state.currentIndex
-            }
-            state.copy(queue = mutable, currentIndex = newIndex)
+        val state = _uiState.value
+        if (index !in state.queue.indices) return
+        val mutable = state.queue.toMutableList()
+        mutable.removeAt(index)
+        val newIndex = when {
+            mutable.isEmpty() -> -1
+            index < state.currentIndex -> state.currentIndex - 1
+            index == state.currentIndex -> state.currentIndex.coerceAtMost(mutable.lastIndex)
+            else -> state.currentIndex
+        }
+        _uiState.update { it.copy(queue = mutable, currentIndex = newIndex) }
+        val exo = getActiveExoPlayerIfReady()
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && index in 0 until exo.mediaItemCount) {
+            exo.removeMediaItem(index)
+        }
+        val active = mutable.getOrNull(newIndex) ?: state.currentItem
+        if (active != null && state.isAudioOnlyMode) {
+            scope.launch { saveMusicSessionInternal(active, state.positionMs, mutable, forceQueue = true) }
         }
     }
 
     fun playQueueIndex(index: Int) {
         val state = _uiState.value
-        if (index in state.queue.indices) {
-            playItem(
-                item = state.queue[index],
-                queue = state.queue,
-                audioOnly = state.isAudioOnlyMode,
-                openPlayerScreen = state.isPlayerScreenOpen
-            )
+        if (index !in state.queue.indices) return
+        val exo = getActiveExoPlayerIfReady()
+        if (state.activeEngine == PlaybackEngine.MEDIA3 && state.isAudioOnlyMode && exo != null && index in 0 until exo.mediaItemCount) {
+            exo.seekToDefaultPosition(index)
+            exo.playWhenReady = true
+            return
         }
+        playItem(
+            item = state.queue[index],
+            queue = state.queue,
+            audioOnly = state.isAudioOnlyMode,
+            openPlayerScreen = state.isPlayerScreenOpen
+        )
     }
 
     fun loadExternalSubtitle(uri: Uri, displayName: String) {
@@ -1591,6 +1833,7 @@ class PlaybackController(
 
     fun switchToBackgroundAudio() {
         _uiState.update { it.copy(isPlayerScreenOpen = false, isAudioOnlyMode = true, isFloatingMiniMode = false) }
+        PlaybackService.activeService?.updateAudioContentType(isMusic = true)
     }
 
     fun closePlayerUi(keepPlayingInBackground: Boolean) {
@@ -1619,6 +1862,10 @@ class PlaybackController(
         saveCurrentPosition()
         playbackGeneration++
         cancelVlcRunnables()
+        pendingExoStart = null
+        pendingExoFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingExoFallbackRunnable = null
+        artworkJob?.cancel()
         vlcHasVout = false
         pendingVlcSeekMs = 0L
         pendingVlcStart = null
@@ -1632,7 +1879,9 @@ class PlaybackController(
         _uiState.update {
             PlayerUiState(
                 aspectRatio = it.aspectRatio,
-                playbackSpeed = currentSettings.defaultSpeed
+                playbackSpeed = currentSettings.defaultSpeed,
+                shuffleEnabled = it.shuffleEnabled,
+                repeatMode = it.repeatMode
             )
         }
     }
@@ -1649,8 +1898,12 @@ class PlaybackController(
                     local.removeListener(exoListener)
                     attachedExoListener = null
                 }
+                if (activePlayerViewRef?.get()?.player === local) {
+                    activePlayerViewRef?.get()?.player = PlaybackService.activePlayer
+                }
                 local.release()
                 localFallbackExoPlayer = null
+                _activeExoPlayer.value = PlaybackService.activePlayer
             }
         }
     }
@@ -1969,6 +2222,171 @@ class PlaybackController(
         }
     }
 
+    private fun executeExoStart(
+        player: ExoPlayer,
+        item: MediaItemModel,
+        queue: List<MediaItemModel>,
+        startPosMs: Long,
+        isAudioOnly: Boolean
+    ) {
+        attachExoListenerTo(player)
+        PlaybackService.activeService?.updateAudioContentType(isMusic = isAudioOnly)
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .clearOverrides()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, isAudioOnly && !item.isVideo)
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !_uiState.value.subtitlesEnabled)
+            .build()
+        player.shuffleModeEnabled = _uiState.value.shuffleEnabled
+        player.repeatMode = toExoRepeatMode(_uiState.value.repeatMode)
+        logDiag("Attempt: Media3 ExoPlayer (single PlaybackService, queue=${if (isAudioOnly) queue.size else 1})")
+
+        val safeStart = startPosMs.coerceAtLeast(0L)
+        if (isAudioOnly && queue.isNotEmpty()) {
+            val targetIdx = queue.indexOfFirst { it.uriString == item.uriString }.coerceAtLeast(0)
+            val mediaItems = queue.map { qItem ->
+                val engineQ = if (qItem.uriString == item.uriString) playbackItemFor(qItem) else qItem
+                buildMediaItem(engineQ, MusicArtworkLoader.getCached(qItem.albumArtUri ?: qItem.uriString))
+            }
+            player.setMediaItems(mediaItems, targetIdx, safeStart)
+            scope.launch { saveMusicSessionInternal(item, safeStart, queue, forceQueue = true) }
+            loadAndApplyArtwork(item, queue, targetIdx)
+        } else {
+            val engineItem = playbackItemFor(item)
+            val mediaItem = buildMediaItem(engineItem, MusicArtworkLoader.getCached(item.albumArtUri ?: item.uriString))
+            player.setMediaItem(mediaItem, safeStart)
+        }
+        player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+        if (_activeExoPlayer.value !== player) {
+            _activeExoPlayer.value = player
+        }
+        activePlayerViewRef?.get()?.let { pv ->
+            if (pv.player !== player) pv.player = player
+        }
+        player.prepare()
+        player.playWhenReady = true
+        _uiState.update { it.copy(isPlaying = true) }
+    }
+
+    private fun buildMediaItem(item: MediaItemModel, artworkBytes: ByteArray? = null): MediaItem {
+        val artist = item.artist.ifBlank { item.folderName.ifBlank { "Unknown Artist" } }
+        val album = item.album.ifBlank { item.folderName }
+        val metaBuilder = MediaMetadata.Builder()
+            .setTitle(item.title)
+            .setDisplayTitle(item.title)
+            .setArtist(artist)
+            .setAlbumTitle(album)
+            .setIsPlayable(true)
+            .setIsBrowsable(false)
+            .setMediaType(if (item.isVideo) MediaMetadata.MEDIA_TYPE_VIDEO else MediaMetadata.MEDIA_TYPE_MUSIC)
+            .setArtworkUri(item.albumArtUri?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
+        if (artworkBytes != null && artworkBytes.isNotEmpty()) {
+            metaBuilder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+        val safeMime = PlaybackFallbackPolicy.resolveMedia3MimeTypeOverride(item.mimeType, item.uri.scheme)
+        return MediaItem.Builder()
+            .setUri(item.uri)
+            .setMediaId(item.uriString)
+            .setMimeType(safeMime)
+            .setMediaMetadata(metaBuilder.build())
+            .build()
+    }
+
+    private fun loadAndApplyArtwork(
+        item: MediaItemModel,
+        queue: List<MediaItemModel>,
+        currentIndex: Int
+    ) {
+        artworkJob?.cancel()
+        artworkJob = scope.launch {
+            val bytes = MusicArtworkLoader.loadArtworkBytes(context, item)
+            if (bytes != null && bytes.isNotEmpty()) {
+                val player = PlaybackService.activePlayer ?: localFallbackExoPlayer
+                if (player != null && _uiState.value.currentItem?.uriString == item.uriString) {
+                    val idx = (0 until player.mediaItemCount).firstOrNull {
+                        player.getMediaItemAt(it).mediaId == item.uriString
+                    }
+                    if (idx != null) {
+                        val updated = buildMediaItem(playbackItemFor(item), bytes)
+                        runCatching { player.replaceMediaItem(idx, updated) }
+                    }
+                }
+            }
+            // Pre-warm neighboring track artwork so lock-screen Previous/Next updates feel instant
+            listOf(currentIndex - 1, currentIndex + 1)
+                .filter { it in queue.indices && it != currentIndex }
+                .forEach { nIdx ->
+                    runCatching { MusicArtworkLoader.loadArtworkBytes(context, queue[nIdx]) }
+                }
+        }
+    }
+
+    private suspend fun saveMusicSessionInternal(
+        item: MediaItemModel,
+        positionMs: Long,
+        queue: List<MediaItemModel>,
+        forceQueue: Boolean = false
+    ) {
+        val queueUris = queue.map { it.uriString }
+        val key = queueUris.joinToString(",")
+        if (forceQueue || key != lastSavedQueueKey) {
+            lastSavedQueueKey = key
+            settingsStore.saveMusicSession(item.uriString, positionMs, queueUris)
+        } else {
+            settingsStore.saveMusicPositionOnly(item.uriString, positionMs)
+        }
+    }
+
+    /**
+     * Restores the last played music track, queue, and position (paused) once after app launch
+     * so the user can resume seamlessly from the mini player or lock screen.
+     */
+    suspend fun restoreLastMusicSessionIfIdle(audioTracks: List<MediaItemModel>) {
+        if (restoredLastSessionOnce || audioTracks.isEmpty()) return
+        if (_uiState.value.currentItem != null) {
+            restoredLastSessionOnce = true
+            return
+        }
+        restoredLastSessionOnce = true
+        val saved = settingsStore.getSavedMusicState()
+        if (saved.lastUri.isBlank()) return
+        val byUri = audioTracks.associateBy { it.uriString }
+        val restoredQueue = saved.queueUris.mapNotNull { byUri[it] }.ifEmpty {
+            byUri[saved.lastUri]?.let { listOf(it) } ?: return
+        }
+        val targetItem = byUri[saved.lastUri] ?: return
+        val targetIndex = restoredQueue.indexOfFirst { it.uriString == targetItem.uriString }.coerceAtLeast(0)
+        val clampedPos = if (targetItem.durationMs > 0L && saved.lastPositionMs > targetItem.durationMs - 5_000L) {
+            0L
+        } else {
+            saved.lastPositionMs.coerceAtLeast(0L)
+        }
+        _uiState.update {
+            it.copy(
+                currentItem = targetItem,
+                queue = restoredQueue,
+                currentIndex = targetIndex,
+                positionMs = clampedPos,
+                durationMs = targetItem.durationMs,
+                isAudioOnlyMode = true,
+                isPlaying = false,
+                shuffleEnabled = saved.shuffleEnabled,
+                repeatMode = saved.repeatMode
+            )
+        }
+    }
+
+    private fun buildResumptionItems(): MediaSession.MediaItemsWithStartPosition? {
+        val state = _uiState.value
+        val queue = state.queue.ifEmpty { return null }
+        val idx = state.currentIndex.coerceIn(0, queue.lastIndex)
+        val items = queue.map { item ->
+            buildMediaItem(item, MusicArtworkLoader.getCached(item.albumArtUri ?: item.uriString))
+        }
+        return MediaSession.MediaItemsWithStartPosition(items, idx, state.positionMs.coerceAtLeast(0L))
+    }
+
     fun saveCurrentPosition(resetIfFinished: Boolean = false) {
         val state = _uiState.value
         val item = state.currentItem ?: return
@@ -1976,6 +2394,9 @@ class PlaybackController(
         val dur = state.durationMs
         scope.launch {
             repository.savePlaybackProgress(item, pos, dur)
+            if (state.isAudioOnlyMode && !item.isVideo) {
+                saveMusicSessionInternal(item, pos, state.queue)
+            }
         }
     }
 
@@ -1983,6 +2404,10 @@ class PlaybackController(
         saveCurrentPosition()
         playbackGeneration++
         cancelVlcRunnables()
+        pendingExoStart = null
+        pendingExoFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingExoFallbackRunnable = null
+        artworkJob?.cancel()
         tickerJob?.cancel()
         sleepTimerJob?.cancel()
         volumeBoostEngine.releaseAudioEffects()
@@ -1999,14 +2424,30 @@ class PlaybackController(
                 local.removeListener(exoListener)
                 attachedExoListener = null
             }
+            if (activePlayerViewRef?.get()?.player === local) {
+                activePlayerViewRef?.get()?.player = PlaybackService.activePlayer
+            }
             local.release()
         }
         localFallbackExoPlayer = null
+        _activeExoPlayer.value = PlaybackService.activePlayer
         mediaController?.release()
         mediaController = null
     }
 
     companion object {
         private const val TAG = "WaqasPlayback"
+
+        internal fun toExoRepeatMode(option: RepeatModeOption): Int = when (option) {
+            RepeatModeOption.OFF -> Player.REPEAT_MODE_OFF
+            RepeatModeOption.ALL -> Player.REPEAT_MODE_ALL
+            RepeatModeOption.ONE -> Player.REPEAT_MODE_ONE
+        }
+
+        internal fun fromExoRepeatMode(mode: Int): RepeatModeOption = when (mode) {
+            Player.REPEAT_MODE_ALL -> RepeatModeOption.ALL
+            Player.REPEAT_MODE_ONE -> RepeatModeOption.ONE
+            else -> RepeatModeOption.OFF
+        }
     }
 }

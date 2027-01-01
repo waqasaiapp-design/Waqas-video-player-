@@ -221,7 +221,14 @@ class MainActivity : FragmentActivity() {
 
         downloaderViewModel = ViewModelProvider(
             this,
-            DownloaderViewModel.Factory(engine = app.container.mediaDownloadEngine)
+            DownloaderViewModel.Factory(
+                engine = app.container.mediaDownloadEngine,
+                resolver = com.example.downloader.MediaUrlResolver(
+                    cookieProvider = { url ->
+                        runCatching { android.webkit.CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+                    }
+                )
+            )
         )[DownloaderViewModel::class.java]
 
         lifecycleScope.launch {
@@ -387,6 +394,19 @@ class MainActivity : FragmentActivity() {
         }
         if (intent.getBooleanExtra(DownloadForegroundService.EXTRA_OPEN_DOWNLOADER, false)) {
             viewModel.setDestination(MainDestination.DOWNLOADER)
+            return
+        }
+        if (intent.getBooleanExtra(com.example.player.PlaybackService.EXTRA_OPEN_MUSIC_PLAYER, false)) {
+            val pState = viewModel.playerState.value
+            if (pState.currentItem != null) {
+                if (pState.isAudioOnlyMode || !pState.currentItem.isVideo) {
+                    viewModel.playbackController.openFullMusicPlayer()
+                } else {
+                    viewModel.playbackController.openPlayerScreen()
+                }
+            } else {
+                viewModel.setDestination(MainDestination.AUDIO)
+            }
             return
         }
         when (intent.action) {
@@ -633,6 +653,12 @@ private fun WaqasPlayerRoot(
         if (!granted) {
             kotlinx.coroutines.delay(450)
             permissionLauncher.launch(requiredPermissions)
+        }
+    }
+
+    LaunchedEffect(audioTracks) {
+        if (audioTracks.isNotEmpty()) {
+            viewModel.playbackController.restoreLastMusicSessionIfIdle(audioTracks)
         }
     }
 
@@ -1380,8 +1406,9 @@ private fun WaqasPlayerRoot(
                         ) {
                             Box(modifier = Modifier.fillMaxSize()) {
                                 if (playerState.activeEngine == PlaybackEngine.MEDIA3) {
-                                    val exo = remember(playerState.activeEngine) {
-                                        viewModel.playbackController.getActiveExoPlayer()
+                                    val exo by viewModel.playbackController.activeExoPlayer.collectAsStateWithLifecycle()
+                                    LaunchedEffect(playerState.activeEngine) {
+                                        viewModel.playbackController.ensureMediaSessionConnected()
                                     }
                                     AndroidView(
                                         factory = { ctx ->
@@ -1392,9 +1419,15 @@ private fun WaqasPlayerRoot(
                                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                                     ViewGroup.LayoutParams.MATCH_PARENT
                                                 )
+                                                viewModel.playbackController.attachExoPlayerView(this)
                                             }
                                         },
-                                        update = { it.player = exo },
+                                        update = { pv ->
+                                            if (pv.player !== exo) {
+                                                pv.player = exo
+                                            }
+                                            viewModel.playbackController.attachExoPlayerView(pv)
+                                        },
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 } else {

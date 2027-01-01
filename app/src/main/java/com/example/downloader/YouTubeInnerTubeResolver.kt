@@ -34,13 +34,28 @@ internal class YouTubeInnerTubeResolver(
             }
         }
 
-        // 2. Fetch watch page HTML once to discover live INNERTUBE_API_KEY, VISITOR_DATA and embedded player JSON
+        // 2. Fetch watch HTML (with embed fallback) to discover live INNERTUBE_API_KEY & VISITOR_DATA
         val watchUrl = if (videoId != null) "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1" else url
-        val html = fetchPage(watchUrl, MediaUrlResolver.DESKTOP_UA, "https://www.youtube.com/")?.body.orEmpty()
+        var html = fetchPage(watchUrl, MediaUrlResolver.DESKTOP_UA, "https://www.youtube.com/")?.body.orEmpty()
+        var apiKey = Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+        var visitorData = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+
+        if (videoId != null && apiKey.isNullOrBlank()) {
+            val embedHtml = fetchPage(
+                "https://www.youtube.com/embed/$videoId",
+                MediaUrlResolver.DESKTOP_UA,
+                "https://www.youtube.com/"
+            )?.body.orEmpty()
+            if (embedHtml.isNotBlank()) {
+                if (html.isBlank()) html = embedHtml
+                apiKey = Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(embedHtml)?.groupValues?.getOrNull(1)
+                if (visitorData.isNullOrBlank()) {
+                    visitorData = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""").find(embedHtml)?.groupValues?.getOrNull(1)
+                }
+            }
+        }
 
         val items = linkedMapOf<String, DownloadableMedia>()
-        val apiKey = Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
-        val visitorData = Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
 
         // 3. Try InnerTube /youtubei/v1/player across multiple official client profiles
         if (videoId != null && !apiKey.isNullOrBlank()) {
@@ -56,8 +71,8 @@ internal class YouTubeInnerTubeResolver(
                 ClientProfile(
                     name = "ANDROID_VR",
                     clientIdHeader = "28",
-                    version = "1.60.19",
-                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                    version = "1.61.48",
+                    userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
                     extraClientFields = mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "osName" to "Android", "osVersion" to "12L", "androidSdkVersion" to 32),
                     includeOriginReferer = false
                 ),
@@ -78,13 +93,22 @@ internal class YouTubeInnerTubeResolver(
                     includeOriginReferer = true
                 ),
                 ClientProfile(
+                    name = "WEB_EMBEDDED_PLAYER",
+                    clientIdHeader = "56",
+                    version = "1.20250101.00.00",
+                    userAgent = MediaUrlResolver.DESKTOP_UA,
+                    extraClientFields = emptyMap(),
+                    includeThirdParty = true,
+                    includeOriginReferer = true
+                ),
+                ClientProfile(
                     name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
                     clientIdHeader = "85",
                     version = "2.0",
                     userAgent = MediaUrlResolver.DESKTOP_UA,
                     extraClientFields = emptyMap(),
                     includeThirdParty = true,
-                    includeOriginReferer = true
+                    includeOriginReferer = false
                 )
             )
 
@@ -93,7 +117,7 @@ internal class YouTubeInnerTubeResolver(
                 val headers = buildMap {
                     put("X-YouTube-Client-Name", profile.clientIdHeader)
                     put("X-YouTube-Client-Version", profile.version)
-                    put("Origin", "https://www.youtube.com")
+                    if (profile.includeOriginReferer) put("Origin", "https://www.youtube.com")
                     if (!visitorData.isNullOrBlank()) put("X-Goog-Visitor-Id", visitorData)
                 }
                 val endpoint = "https://www.youtube.com/youtubei/v1/player?key=$apiKey&prettyPrint=false"
@@ -112,8 +136,14 @@ internal class YouTubeInnerTubeResolver(
                 author = parsed.author
                 thumb = parsed.thumb
                 parsed.items.forEach { items.putIfAbsent(it.mediaUrl + "|" + (it.audioCompanionUrl.orEmpty()), it) }
-                // Stop early only once we actually have a progressive (audio+video) MP4 stream
-                if (items.values.any { it.kind == MediaKind.VIDEO && it.audioCompanionUrl == null }) break
+                // Stop early only once we have a progressive MP4 or a muxable adaptive MP4+M4A pair
+                if (items.values.any {
+                        it.kind == MediaKind.VIDEO &&
+                            (it.audioCompanionUrl != null || !it.qualityLabel.contains("No Audio"))
+                    }
+                ) {
+                    break
+                }
             }
         }
 
@@ -137,14 +167,18 @@ internal class YouTubeInnerTubeResolver(
             }
         }
 
-        if (items.isNotEmpty()) {
-            // Sort: progressive/muxed VIDEO first (highest quality first), then adaptive VIDEO, then AUDIO last
+        val isMusicUrl = url.lowercase(Locale.ROOT).contains("music.youtube.com")
+        val hasAnyVideo = items.values.any { it.kind == MediaKind.VIDEO }
+
+        if (items.isNotEmpty() && (hasAnyVideo || isMusicUrl)) {
+            // Sort: progressive MP4 first, then muxable adaptive VIDEO+AUDIO, then video-only, then AUDIO last
             val sorted = items.values.sortedWith(
                 compareBy<DownloadableMedia> {
                     when {
-                        it.kind == MediaKind.VIDEO && it.audioCompanionUrl == null -> 0
-                        it.kind == MediaKind.VIDEO -> 1
-                        else -> 2
+                        it.kind == MediaKind.VIDEO && it.audioCompanionUrl == null && !it.qualityLabel.contains("No Audio") -> 0
+                        it.kind == MediaKind.VIDEO && it.audioCompanionUrl != null -> 1
+                        it.kind == MediaKind.VIDEO -> 2
+                        else -> 3
                     }
                 }.thenByDescending { parseQualityScore(it.qualityLabel) }
             ).distinctBy { "${it.kind}_${it.qualityLabel}_${it.audioCompanionUrl != null}" }
@@ -164,7 +198,7 @@ internal class YouTubeInnerTubeResolver(
             platform = SocialPlatform.YOUTUBE,
             title = title,
             thumbnailUrl = thumb,
-            reason = "YouTube encrypted or restricted direct download links for this video. Tap Open in Smart Browser to play and capture it live."
+            reason = "YouTube encrypted or restricted direct video streams for this link. Tap Open in Smart Browser to play and capture the video live."
         )
     }
 
@@ -282,7 +316,9 @@ internal class YouTubeInnerTubeResolver(
                     val url: String,
                     val mime: String,
                     val codecs: String,
+                    val width: Int,
                     val height: Int,
+                    val shortSide: Int,
                     val qualityLabel: String,
                     val sizeBytes: Long
                 )
@@ -310,28 +346,42 @@ internal class YouTubeInnerTubeResolver(
                                 bestAudioAnySize = size
                             }
                         } else if (baseMime == "video/mp4" || baseMime == "video/webm") {
+                            val width = f.optInt("width", 0)
                             val height = f.optInt("height", 0)
-                            val label = f.optString("qualityLabel").ifBlank { if (height > 0) "${height}p" else "HD" }
-                            adaptiveVideos.add(AdaptiveVideo(directUrl, baseMime, codecs, height, label, size))
+                            val shortSide = when {
+                                width > 0 && height > 0 -> minOf(width, height)
+                                height > 0 -> height
+                                else -> width
+                            }
+                            val label = f.optString("qualityLabel").ifBlank {
+                                if (shortSide > 0) "${shortSide}p" else "HD"
+                            }
+                            adaptiveVideos.add(AdaptiveVideo(directUrl, baseMime, codecs, width, height, shortSide, label, size))
                         }
                     }
                 }
 
-                // Prefer H.264/AVC1 MP4 adaptive streams (best Android Gallery & MediaMuxer compatibility), capped up to 1080p
+                // Prefer H.264/AVC1 MP4 adaptive streams (best Android Gallery & MediaMuxer compatibility), capped at 1080p short side (handles portrait Shorts 1080x1920!)
                 val mp4AvcVideos = adaptiveVideos
                     .filter { it.mime == "video/mp4" && (it.codecs.contains("avc1") || it.codecs.isBlank()) }
-                    .sortedByDescending { it.height }
+                    .sortedByDescending { it.shortSide }
                 val fallbackVideos = adaptiveVideos
                     .filterNot { it in mp4AvcVideos }
-                    .sortedByDescending { it.height }
+                    .sortedByDescending { it.shortSide }
 
-                val chosenVideos = (mp4AvcVideos.ifEmpty { fallbackVideos })
-                    .filter { it.height <= 1080 || mp4AvcVideos.isEmpty() }
+                val orderedVideos = mp4AvcVideos.ifEmpty { fallbackVideos }
+                val chosenVideos = orderedVideos
+                    .filter { it.shortSide <= 1080 }
+                    .ifEmpty { orderedVideos }
                     .distinctBy { it.qualityLabel }
                     .take(4)
 
                 chosenVideos.forEach { v ->
-                    val canMuxWithM4a = v.mime == "video/mp4" && bestAudioMp4Url != null
+                    val muxCompatibleCodec = v.codecs.contains("avc1") ||
+                        v.codecs.contains("hev1") ||
+                        v.codecs.contains("hvc1") ||
+                        v.codecs.isBlank()
+                    val canMuxWithM4a = v.mime == "video/mp4" && bestAudioMp4Url != null && muxCompatibleCodec
                     out.add(
                         DownloadableMedia(
                             id = MediaUrlResolver.shortHash(v.url),
@@ -339,7 +389,11 @@ internal class YouTubeInnerTubeResolver(
                             mediaUrl = v.url,
                             thumbnailUrl = thumb,
                             mimeType = v.mime,
-                            qualityLabel = if (canMuxWithM4a) "${v.qualityLabel} Video + Audio" else "${v.qualityLabel} Video",
+                            qualityLabel = if (canMuxWithM4a) {
+                                "${v.qualityLabel} Video + Audio"
+                            } else {
+                                "${v.qualityLabel} Video (No Audio)"
+                            },
                             formatLabel = if (v.mime == "video/webm") "WEBM" else "MP4",
                             kind = MediaKind.VIDEO,
                             sizeBytesEstimate = v.sizeBytes,
@@ -382,6 +436,7 @@ internal class YouTubeInnerTubeResolver(
                 Regex("""youtube\.com/shorts/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
                 Regex("""youtube\.com/live/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
                 Regex("""youtube\.com/embed/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
+                Regex("""youtube\.com/v/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
                 Regex("""youtu\.be/([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE),
                 Regex("""[?&]v=([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE)
             )
