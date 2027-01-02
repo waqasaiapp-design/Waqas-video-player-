@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.DonutLarge
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
@@ -96,7 +97,8 @@ fun DownloaderScreen(
     onOpenPhotosGallery: () -> Unit,
     onShareMedia: (Uri, String, String) -> Unit,
     onBack: () -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onMediaSavedToGallery: (MediaKind) -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
@@ -148,7 +150,7 @@ fun DownloaderScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Videos • Reels • Photos",
+                    text = "Videos • Reels • Status • Photos",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
@@ -196,26 +198,28 @@ fun DownloaderScreen(
             }
         }
 
-        // Sleek 3-tab segmented switcher
+        // Sleek 4-tab segmented switcher
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainer)
                 .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             DownloaderTab.entries.forEach { tab ->
                 val selected = uiState.activeTab == tab
                 val label = when (tab) {
                     DownloaderTab.HOME -> "Home"
                     DownloaderTab.BROWSER -> "Browser"
-                    DownloaderTab.DOWNLOADS -> if (activeCount > 0) "Queue ($activeCount)" else "Queue"
+                    DownloaderTab.STATUS -> "Status"
+                    DownloaderTab.DOWNLOADS -> if (activeCount > 0) "Queue($activeCount)" else "Queue"
                 }
                 val icon = when (tab) {
                     DownloaderTab.HOME -> Icons.Rounded.AutoAwesome
                     DownloaderTab.BROWSER -> Icons.Rounded.Language
+                    DownloaderTab.STATUS -> Icons.Rounded.DonutLarge
                     DownloaderTab.DOWNLOADS -> Icons.Rounded.Download
                 }
                 Surface(
@@ -228,10 +232,10 @@ fun DownloaderScreen(
                         .clickable { viewModel.selectTab(tab) }
                         .testTag("downloader_tab_${tab.name.lowercase()}")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                    Column(
+                        modifier = Modifier.padding(horizontal = 2.dp, vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
                     ) {
                         Icon(
                             imageVector = icon,
@@ -239,10 +243,10 @@ fun DownloaderScreen(
                             tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = label,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -282,6 +286,7 @@ fun DownloaderScreen(
                     onDownloadOne = viewModel::enqueueDownload,
                     onDownloadAll = viewModel::enqueueAll,
                     onOpenDownloadsTab = { viewModel.selectTab(DownloaderTab.DOWNLOADS) },
+                    onOpenStatusTab = { viewModel.selectTab(DownloaderTab.STATUS) },
                     onPlayVideo = onPlayVideo,
                     onOpenPhotosGallery = onOpenPhotosGallery
                 )
@@ -297,6 +302,13 @@ fun DownloaderScreen(
                     onClearDetected = viewModel::clearDetectedBrowserMedia,
                     onDownloadItem = viewModel::enqueueDownload,
                     onDownloadAll = viewModel::enqueueAll,
+                    onShowMessage = onShowMessage
+                )
+
+                DownloaderTab.STATUS -> WhatsAppStatusTab(
+                    onPlayVideo = onPlayVideo,
+                    onShareMedia = onShareMedia,
+                    onMediaSavedToGallery = onMediaSavedToGallery,
                     onShowMessage = onShowMessage
                 )
 
@@ -336,6 +348,7 @@ private fun DownloaderHomeContent(
     onDownloadOne: (DownloadableMedia) -> Unit,
     onDownloadAll: (List<DownloadableMedia>) -> Unit,
     onOpenDownloadsTab: () -> Unit,
+    onOpenStatusTab: () -> Unit,
     onPlayVideo: (Uri, String) -> Unit,
     onOpenPhotosGallery: () -> Unit
 ) {
@@ -611,6 +624,67 @@ private fun DownloaderHomeContent(
                         modifier = Modifier.weight(1f),
                         onClick = { onOpenPlatform(SocialPlatform.YOUTUBE) }
                     )
+                }
+                val waGreen = Color(0xFF25D366)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, waGreen.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = onOpenStatusTab)
+                        .testTag("downloader_home_whatsapp_status_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(waGreen.copy(alpha = 0.16f), Color.Transparent)
+                                )
+                            )
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = waGreen.copy(alpha = 0.22f),
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DonutLarge,
+                                    contentDescription = null,
+                                    tint = waGreen,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "WhatsApp Status Saver",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "View & save WhatsApp and WA Business photos & videos",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "Open WhatsApp Status Saver",
+                            tint = waGreen,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
         }

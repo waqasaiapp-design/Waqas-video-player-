@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -30,6 +31,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +65,8 @@ fun FoldersScreen(
     onAddQueue: (MediaItemModel) -> Unit,
     onPlayAudio: (MediaItemModel, List<MediaItemModel>) -> Unit,
     onMovePrivate: (MediaItemModel) -> Unit,
+    getScrollPosition: (String) -> Pair<Int, Int> = { 0 to 0 },
+    onSaveScrollPosition: (String, Int, Int) -> Unit = { _, _, _ -> },
     onBack: () -> Unit = {}
 ) {
     if (selectedFolder != null) {
@@ -119,7 +124,22 @@ fun FoldersScreen(
                     modifier = Modifier.weight(1f)
                 )
             } else {
+                val folderKey = "folder_${selectedFolder.path}_${selectedFolder.name}"
+                val folderListState = remember(folderKey) {
+                    val saved = getScrollPosition(folderKey)
+                    LazyListState(saved.first, saved.second)
+                }
+                DisposableEffect(folderListState, folderKey) {
+                    onDispose {
+                        onSaveScrollPosition(
+                            folderKey,
+                            folderListState.firstVisibleItemIndex,
+                            folderListState.firstVisibleItemScrollOffset
+                        )
+                    }
+                }
                 LazyColumn(
+                    state = folderListState,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -127,7 +147,14 @@ fun FoldersScreen(
                     items(folderVideos, key = { it.id }) { item ->
                         VideoListRow(
                             item = item,
-                            onClick = { onPlayVideo(item, folderVideos) },
+                            onClick = {
+                                onSaveScrollPosition(
+                                    folderKey,
+                                    folderListState.firstVisibleItemIndex,
+                                    folderListState.firstVisibleItemScrollOffset
+                                )
+                                onPlayVideo(item, folderVideos)
+                            },
                             onFavoriteClick = { onToggleFavorite(item) },
                             onShareClick = { onShare(item) },
                             onRenameClick = { onRename(item) },
@@ -135,7 +162,14 @@ fun FoldersScreen(
                             onInfoClick = { onInfo(item) },
                             onAddPlaylistClick = { onAddPlaylist(item) },
                             onAddQueueClick = { onAddQueue(item) },
-                            onPlayAudioClick = { onPlayAudio(item, folderVideos) },
+                            onPlayAudioClick = {
+                                onSaveScrollPosition(
+                                    folderKey,
+                                    folderListState.firstVisibleItemIndex,
+                                    folderListState.firstVisibleItemScrollOffset
+                                )
+                                onPlayAudio(item, folderVideos)
+                            },
                             onTogglePrivateClick = { onMovePrivate(item) }
                         )
                     }
@@ -150,7 +184,22 @@ fun FoldersScreen(
                 modifier = Modifier.weight(1f)
             )
         } else {
+            val rootKey = "folders_root"
+            val rootListState = remember(rootKey) {
+                val saved = getScrollPosition(rootKey)
+                LazyListState(saved.first, saved.second)
+            }
+            DisposableEffect(rootListState, rootKey) {
+                onDispose {
+                    onSaveScrollPosition(
+                        rootKey,
+                        rootListState.firstVisibleItemIndex,
+                        rootListState.firstVisibleItemScrollOffset
+                    )
+                }
+            }
             LazyColumn(
+                state = rootListState,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -160,7 +209,14 @@ fun FoldersScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
-                            .clickable { onSelectFolder(folder) }
+                            .clickable {
+                                onSaveScrollPosition(
+                                    rootKey,
+                                    rootListState.firstVisibleItemIndex,
+                                    rootListState.firstVisibleItemScrollOffset
+                                )
+                                onSelectFolder(folder)
+                            }
                             .testTag("folder_card_${folder.name}"),
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(

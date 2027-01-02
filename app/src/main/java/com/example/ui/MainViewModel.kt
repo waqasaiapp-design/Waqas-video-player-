@@ -428,6 +428,16 @@ class MainViewModel(
         }
     }
 
+    private val scrollPositions = mutableMapOf<String, Pair<Int, Int>>()
+
+    fun saveScrollPosition(key: String, index: Int, offset: Int) {
+        scrollPositions[key] = index.coerceAtLeast(0) to offset.coerceAtLeast(0)
+    }
+
+    fun getScrollPosition(key: String): Pair<Int, Int> {
+        return scrollPositions[key] ?: (0 to 0)
+    }
+
     fun clearToast() {
         _uiState.update { it.copy(toastMessage = null) }
     }

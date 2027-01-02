@@ -302,8 +302,9 @@ class VaultRepository(
     }
 
     /**
-     * Resolves Android Photo Picker (`content://media/picker/...`) or document URIs into canonical
-     * `MediaStore.Images.Media` / `MediaStore.Video.Media` URIs accepted by `MediaStore.createDeleteRequest`.
+     * Resolves Android Photo Picker (`content://media/picker/...`), `file/<id>`, `downloads/<id>`,
+     * or document URIs into canonical `MediaStore.Images.Media` / `MediaStore.Video.Media` URIs
+     * accepted by `MediaStore.createDeleteRequest` and `contentResolver.delete`.
      * Returns null when the source cannot be safely mapped (e.g., cloud-only photos).
      */
     fun resolveDeletableMediaStoreUri(
@@ -315,16 +316,23 @@ class VaultRepository(
         if (!uri.scheme.equals("content", ignoreCase = true)) return null
         if (isCanonicalMediaStoreUri(uri)) return uri
 
-        val collection = if (type == VaultMediaType.PHOTO) {
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        } else {
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        }
+        val primaryCollection = mediaCollectionUri(type, includeAllVolumes = false)
+        val allVolumesCollection = mediaCollectionUri(type, includeAllVolumes = true)
 
         // 1. Official Android 10+ resolver for Photo Picker & provider URIs
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val mapped = runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
-            if (mapped != null && isCanonicalMediaStoreUri(mapped)) return mapped
+            if (mapped != null) {
+                if (isCanonicalMediaStoreUri(mapped)) return mapped
+                val normalized = normalizeNonCanonicalMediaUri(mapped, type, primaryCollection)
+                if (normalized != null) return normalized
+            }
+        }
+
+        // 1b. Handle `content://media/<volume>/file/<id>` or `downloads/<id>` directly
+        if (uri.authority == MediaStore.AUTHORITY) {
+            val normalized = normalizeNonCanonicalMediaUri(uri, type, primaryCollection)
+            if (normalized != null) return normalized
         }
 
         // 2. DocumentsContract media document URI (`image:123` / `video:123`)
@@ -338,7 +346,7 @@ class VaultRepository(
                 if (id != null) {
                     val expectedType = if (type == VaultMediaType.PHOTO) "image" else "video"
                     if (parts[0].equals(expectedType, ignoreCase = true)) {
-                        return ContentUris.withAppendedId(collection, id)
+                        return ContentUris.withAppendedId(primaryCollection, id)
                     }
                 }
             }
@@ -346,27 +354,181 @@ class VaultRepository(
 
         // 3. Unique (DISPLAY_NAME, SIZE) match fallback (only accepts an unambiguous single match)
         if (displayName.isNotBlank() && sizeBytes > 0L) {
-            runCatching {
-                context.contentResolver.query(
-                    collection,
-                    arrayOf(MediaStore.MediaColumns._ID),
-                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.SIZE} = ?",
-                    arrayOf(displayName, sizeBytes.toString()),
-                    null
-                )?.use { cursor ->
-                    if (cursor.count == 1 && cursor.moveToFirst()) {
-                        val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
-                        if (idIdx >= 0) {
-                            return ContentUris.withAppendedId(collection, cursor.getLong(idIdx))
-                        }
-                    }
-                }
+            val collections = listOf(allVolumesCollection, primaryCollection).distinct()
+            for (col in collections) {
+                val matched = queryUniqueUriByNameAndSize(col, type, displayName, sizeBytes)
+                if (matched != null) return matched
             }
         }
         return null
     }
 
-    private fun isCanonicalMediaStoreUri(uri: Uri): Boolean {
+    private fun mediaCollectionUri(type: VaultMediaType, includeAllVolumes: Boolean): Uri {
+        val fallback = if (type == VaultMediaType.PHOTO) {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        if (!includeAllVolumes || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return fallback
+        return runCatching {
+            if (type == VaultMediaType.PHOTO) {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            } else {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            }
+        }.getOrDefault(fallback)
+    }
+
+    private fun normalizeNonCanonicalMediaUri(
+        uri: Uri,
+        type: VaultMediaType,
+        primaryCollection: Uri
+    ): Uri? {
+        val path = uri.path ?: return null
+        if (path.contains("/picker/", ignoreCase = true)) return null
+        val id = uri.lastPathSegment?.toLongOrNull() ?: return null
+        if (path.contains("/downloads/", ignoreCase = true) || path.contains("/file/", ignoreCase = true)) {
+            val candidate = ContentUris.withAppendedId(primaryCollection, id)
+            if (mediaStoreUriExists(candidate)) return candidate
+            val expectedMediaType = if (type == VaultMediaType.PHOTO) {
+                MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+            } else {
+                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+            }
+            val matchesType = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                        idx >= 0 && cursor.getInt(idx) == expectedMediaType
+                    } else false
+                } ?: false
+            }.getOrDefault(false)
+            if (matchesType) return candidate
+        }
+        return null
+    }
+
+    private fun queryUniqueUriByNameAndSize(
+        collection: Uri,
+        type: VaultMediaType,
+        displayName: String,
+        sizeBytes: Long
+    ): Uri? {
+        val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.VOLUME_NAME)
+        } else {
+            arrayOf(MediaStore.MediaColumns._ID)
+        }
+        return runCatching {
+            context.contentResolver.query(
+                collection,
+                projection,
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.SIZE} = ?",
+                arrayOf(displayName, sizeBytes.toString()),
+                null
+            )?.use { cursor ->
+                if (cursor.count == 1 && cursor.moveToFirst()) {
+                    val idIdx = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    if (idIdx >= 0) {
+                        val id = cursor.getLong(idIdx)
+                        val targetCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val volIdx = cursor.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
+                            val volName = if (volIdx >= 0) cursor.getString(volIdx).orEmpty() else ""
+                            if (volName.isNotBlank()) {
+                                if (type == VaultMediaType.PHOTO) {
+                                    MediaStore.Images.Media.getContentUri(volName)
+                                } else {
+                                    MediaStore.Video.Media.getContentUri(volName)
+                                }
+                            } else {
+                                mediaCollectionUri(type, includeAllVolumes = false)
+                            }
+                        } else {
+                            collection
+                        }
+                        ContentUris.withAppendedId(targetCollection, id)
+                    } else null
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Checks whether a `content://` MediaStore URI currently exists in Gallery (excluding trashed rows on API 30+).
+     */
+    fun mediaStoreUriExists(uri: Uri): Boolean {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return false
+        if (uri.authority == MediaStore.AUTHORITY && uri.path?.contains("/picker/", ignoreCase = true) == true) {
+            return false
+        }
+        return runCatching {
+            val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && uri.authority == MediaStore.AUTHORITY) {
+                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.IS_TRASHED)
+            } else {
+                arrayOf(MediaStore.MediaColumns._ID)
+            }
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && uri.authority == MediaStore.AUTHORITY) {
+                    val trashedIdx = cursor.getColumnIndex(MediaStore.MediaColumns.IS_TRASHED)
+                    if (trashedIdx >= 0 && !cursor.isNull(trashedIdx) && cursor.getInt(trashedIdx) == 1) {
+                        return@use false
+                    }
+                }
+                true
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Returns the canonical MediaStore URI for an entry's original Gallery file if it still exists.
+     */
+    fun resolveExistingGalleryUri(entry: VaultEntry): Uri? {
+        val rawUri = entry.originalUriString.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val resolved = if (rawUri != null) {
+            resolveDeletableMediaStoreUri(
+                uri = rawUri,
+                type = entry.type,
+                displayName = entry.originalName,
+                sizeBytes = entry.originalSizeBytes
+            )
+        } else if (entry.originalName.isNotBlank() && entry.originalSizeBytes > 0L) {
+            queryUniqueUriByNameAndSize(
+                collection = mediaCollectionUri(entry.type, includeAllVolumes = true),
+                type = entry.type,
+                displayName = entry.originalName,
+                sizeBytes = entry.originalSizeBytes
+            )
+        } else {
+            null
+        }
+        return resolved?.takeIf { mediaStoreUriExists(it) }
+    }
+
+    fun originalExistsInGallery(entry: VaultEntry): Boolean {
+        return resolveExistingGalleryUri(entry) != null
+    }
+
+    suspend fun findOriginalsStillInGallery(entries: List<VaultEntry>): Map<String, Uri> =
+        withContext(Dispatchers.IO) {
+            val result = LinkedHashMap<String, Uri>()
+            entries.forEach { entry ->
+                val existingUri = resolveExistingGalleryUri(entry)
+                if (existingUri != null) {
+                    result[entry.id] = existingUri
+                }
+            }
+            result
+        }
+
+    fun isCanonicalMediaStoreUri(uri: Uri): Boolean {
         if (!uri.scheme.equals("content", ignoreCase = true)) return false
         if (uri.authority != MediaStore.AUTHORITY) return false
         val path = uri.path ?: return false
@@ -477,7 +639,35 @@ class VaultRepository(
                         }
                         values.clear()
                         values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        values.put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
                         context.contentResolver.update(itemUri, values, null, null)
+                        runCatching {
+                            context.contentResolver.notifyChange(itemUri, null)
+                            context.contentResolver.notifyChange(collection, null)
+                        }
+                        runCatching {
+                            @Suppress("DEPRECATION")
+                            context.contentResolver.query(
+                                itemUri,
+                                arrayOf(MediaStore.MediaColumns.DATA),
+                                null,
+                                null,
+                                null
+                            )?.use { cursor ->
+                                if (cursor.moveToFirst()) {
+                                    val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                                    val filePath = if (dataIdx >= 0) cursor.getString(dataIdx).orEmpty() else ""
+                                    if (filePath.isNotBlank()) {
+                                        MediaScannerConnection.scanFile(
+                                            context,
+                                            arrayOf(filePath),
+                                            arrayOf(entry.mimeType),
+                                            null
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         return "$relPath$cleanName"
                     } catch (e: Throwable) {
                         runCatching { context.contentResolver.delete(itemUri, null, null) }

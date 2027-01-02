@@ -50,6 +50,7 @@ enum class DownloadTaskStatus {
 enum class DownloaderTab(val label: String) {
     HOME("Home"),
     BROWSER("Browser"),
+    STATUS("Status"),
     DOWNLOADS("Downloads")
 }
 

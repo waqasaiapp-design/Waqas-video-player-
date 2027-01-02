@@ -327,4 +327,76 @@ class SecurityCryptoAndVaultTest {
         assertTrue(diag.requiresRestrictedSettingsGuide)
         assertTrue(diag.summaryMessage.contains("Allow restricted settings", ignoreCase = true))
     }
+
+    @Test
+    fun vaultRepository_tracksGalleryPresenceAndRejectsTrashedOrMissingEntries() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "vault_gallery_presence_${System.nanoTime()}").apply { mkdirs() }
+        val key = testAesKey()
+        val repo = VaultRepository(context, vaultRootOverride = tempRoot, keyProvider = { key })
+        try {
+            val videoBytes = ByteArray(16 * 1024).also { SecureRandom().nextBytes(it) }
+            val missingEntry = repo.encryptBytesForTest(
+                id = "vid-missing",
+                bytes = videoBytes,
+                type = VaultMediaType.VIDEO,
+                name = "missing.mp4",
+                mimeType = "video/mp4",
+                extension = "mp4"
+            ).copy(originalUriString = "content://media/external/video/media/999999")
+
+            val fileEntry = repo.encryptBytesForTest(
+                id = "vid-file",
+                bytes = videoBytes,
+                type = VaultMediaType.VIDEO,
+                name = "local_only.mp4",
+                mimeType = "video/mp4",
+                extension = "mp4"
+            ).copy(originalUriString = "file:///sdcard/Movies/local_only.mp4")
+
+            val pickerUri = Uri.parse("content://media/picker/0/com.android.providers.media.photopicker/media/55")
+            assertFalse(repo.isCanonicalMediaStoreUri(pickerUri))
+            assertFalse(repo.mediaStoreUriExists(pickerUri))
+            assertFalse(repo.mediaStoreUriExists(Uri.parse("file:///sdcard/Movies/local_only.mp4")))
+            assertTrue(repo.isCanonicalMediaStoreUri(Uri.parse("content://media/external/video/media/42")))
+            assertFalse(repo.isCanonicalMediaStoreUri(Uri.parse("content://media/external/downloads/42")))
+
+            val remaining = repo.findOriginalsStillInGallery(listOf(missingEntry, fileEntry))
+            assertTrue(remaining.isEmpty())
+            assertFalse(repo.originalExistsInGallery(missingEntry))
+            assertFalse(repo.originalExistsInGallery(fileEntry))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vaultRepository_restoresVideoToGalleryAndRemovesFromVaultWhenVerified() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "vault_restore_test_${System.nanoTime()}").apply { mkdirs() }
+        val key = testAesKey()
+        val repo = VaultRepository(context, vaultRootOverride = tempRoot, keyProvider = { key })
+        try {
+            val payload = ByteArray(128 * 1024).also { SecureRandom().nextBytes(it) }
+            val entry = repo.encryptBytesForTest(
+                id = "vid-restore",
+                bytes = payload,
+                type = VaultMediaType.VIDEO,
+                name = "clip_to_unlock.mp4",
+                mimeType = "video/mp4",
+                extension = "mp4"
+            )
+            assertEquals(1, repo.entries.value.size)
+
+            val encFile = File(File(tempRoot, "videos"), entry.encryptedFileName)
+            assertTrue(encFile.exists())
+
+            val result = repo.restoreToGallery(entry, removeFromVaultAfterRestore = true)
+            assertTrue("Expected restoreToGallery to succeed: ${result.exceptionOrNull()}", result.isSuccess)
+            assertTrue(repo.entries.value.isEmpty())
+            assertFalse(encFile.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

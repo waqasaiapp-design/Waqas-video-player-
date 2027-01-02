@@ -422,6 +422,9 @@ fun LockCenterScreen(
                     onAddPlaylistLegacy = onAddPlaylistLegacy,
                     onAddQueueLegacy = onAddQueueLegacy,
                     onPlayAudioLegacy = onPlayAudioLegacy,
+                    entriesStillInGallery = ui.entriesStillInGallery,
+                    onRemoveOriginalFromGallery = { lockViewModel.requestRemoveOriginalFromGallery(it) },
+                    onRemoveAllOriginalsFromGallery = { lockViewModel.requestRemoveAllRemainingOriginalsFromGallery(VaultMediaType.VIDEO) },
                     onBack = { lockViewModel.navigateBackToHub() }
                 )
             }

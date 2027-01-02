@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -57,6 +59,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -116,7 +120,9 @@ fun HomeLibraryScreen(
     onCreatePlaylist: () -> Unit,
     onOpenPlaylist: (PlaylistWithCount?) -> Unit,
     onDeletePlaylist: (Long) -> Unit,
-    onRemoveFromPlaylist: (Long, String) -> Unit
+    onRemoveFromPlaylist: (Long, String) -> Unit,
+    getScrollPosition: (String) -> Pair<Int, Int> = { 0 to 0 },
+    onSaveScrollPosition: (String, Int, Int) -> Unit = { _, _, _ -> }
 ) {
     val activePlaylist = uiState.selectedPlaylist
     if (activePlaylist != null) {
@@ -461,7 +467,22 @@ fun HomeLibraryScreen(
                     modifier = Modifier.weight(1f)
                 )
             } else {
+                val plKey = "playlist_${activePlaylist.id}"
+                val plListState = remember(plKey) {
+                    val saved = getScrollPosition(plKey)
+                    LazyListState(saved.first, saved.second)
+                }
+                DisposableEffect(plListState, plKey) {
+                    onDispose {
+                        onSaveScrollPosition(
+                            plKey,
+                            plListState.firstVisibleItemIndex,
+                            plListState.firstVisibleItemScrollOffset
+                        )
+                    }
+                }
                 LazyColumn(
+                    state = plListState,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -469,7 +490,14 @@ fun HomeLibraryScreen(
                     items(playlistVideos, key = { it.id }) { item ->
                         VideoListRow(
                             item = item,
-                            onClick = { onPlayVideo(item, playlistVideos) },
+                            onClick = {
+                                onSaveScrollPosition(
+                                    plKey,
+                                    plListState.firstVisibleItemIndex,
+                                    plListState.firstVisibleItemScrollOffset
+                                )
+                                onPlayVideo(item, playlistVideos)
+                            },
                             onFavoriteClick = { onToggleFavorite(item) },
                             onShareClick = { onShare(item) },
                             onRenameClick = { onRename(item) },
@@ -477,7 +505,14 @@ fun HomeLibraryScreen(
                             onInfoClick = { onInfo(item) },
                             onAddPlaylistClick = { onAddPlaylist(item) },
                             onAddQueueClick = { onAddQueue(item) },
-                            onPlayAudioClick = { onPlayAudio(item, playlistVideos) },
+                            onPlayAudioClick = {
+                                onSaveScrollPosition(
+                                    plKey,
+                                    plListState.firstVisibleItemIndex,
+                                    plListState.firstVisibleItemScrollOffset
+                                )
+                                onPlayAudio(item, playlistVideos)
+                            },
                             onTogglePrivateClick = { onMovePrivate(item) }
                         )
                     }
@@ -629,7 +664,22 @@ fun HomeLibraryScreen(
             )
         } else if (settings.isGridLayout || isExpandedScreen) {
             val columns = if (isExpandedScreen) 3 else 2
+            val gridKey = "home_grid_${uiState.selectedTab.name}"
+            val gridState = remember(gridKey) {
+                val saved = getScrollPosition(gridKey)
+                LazyGridState(saved.first, saved.second)
+            }
+            DisposableEffect(gridState, gridKey) {
+                onDispose {
+                    onSaveScrollPosition(
+                        gridKey,
+                        gridState.firstVisibleItemIndex,
+                        gridState.firstVisibleItemScrollOffset
+                    )
+                }
+            }
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Fixed(columns),
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 100.dp),
@@ -639,7 +689,14 @@ fun HomeLibraryScreen(
                 items(displayedVideos, key = { it.id }) { item ->
                     VideoGridCard(
                         item = item,
-                        onClick = { onPlayVideo(item, displayedVideos) },
+                        onClick = {
+                            onSaveScrollPosition(
+                                gridKey,
+                                gridState.firstVisibleItemIndex,
+                                gridState.firstVisibleItemScrollOffset
+                            )
+                            onPlayVideo(item, displayedVideos)
+                        },
                         onFavoriteClick = { onToggleFavorite(item) },
                         onShareClick = { onShare(item) },
                         onRenameClick = { onRename(item) },
@@ -647,13 +704,35 @@ fun HomeLibraryScreen(
                         onInfoClick = { onInfo(item) },
                         onAddPlaylistClick = { onAddPlaylist(item) },
                         onAddQueueClick = { onAddQueue(item) },
-                        onPlayAudioClick = { onPlayAudio(item, displayedVideos) },
+                        onPlayAudioClick = {
+                            onSaveScrollPosition(
+                                gridKey,
+                                gridState.firstVisibleItemIndex,
+                                gridState.firstVisibleItemScrollOffset
+                            )
+                            onPlayAudio(item, displayedVideos)
+                        },
                         onTogglePrivateClick = { onMovePrivate(item) }
                     )
                 }
             }
         } else {
+            val listKey = "home_list_${uiState.selectedTab.name}"
+            val listState = remember(listKey) {
+                val saved = getScrollPosition(listKey)
+                LazyListState(saved.first, saved.second)
+            }
+            DisposableEffect(listState, listKey) {
+                onDispose {
+                    onSaveScrollPosition(
+                        listKey,
+                        listState.firstVisibleItemIndex,
+                        listState.firstVisibleItemScrollOffset
+                    )
+                }
+            }
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 100.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -744,7 +823,14 @@ fun HomeLibraryScreen(
                 items(displayedVideos, key = { it.id }) { item ->
                     VideoListRow(
                         item = item,
-                        onClick = { onPlayVideo(item, displayedVideos) },
+                        onClick = {
+                            onSaveScrollPosition(
+                                listKey,
+                                listState.firstVisibleItemIndex,
+                                listState.firstVisibleItemScrollOffset
+                            )
+                            onPlayVideo(item, displayedVideos)
+                        },
                         onFavoriteClick = { onToggleFavorite(item) },
                         onShareClick = { onShare(item) },
                         onRenameClick = { onRename(item) },
@@ -752,7 +838,14 @@ fun HomeLibraryScreen(
                         onInfoClick = { onInfo(item) },
                         onAddPlaylistClick = { onAddPlaylist(item) },
                         onAddQueueClick = { onAddQueue(item) },
-                        onPlayAudioClick = { onPlayAudio(item, displayedVideos) },
+                        onPlayAudioClick = {
+                            onSaveScrollPosition(
+                                listKey,
+                                listState.firstVisibleItemIndex,
+                                listState.firstVisibleItemScrollOffset
+                            )
+                            onPlayAudio(item, displayedVideos)
+                        },
                         onTogglePrivateClick = { onMovePrivate(item) }
                     )
                 }

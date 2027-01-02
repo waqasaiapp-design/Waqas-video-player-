@@ -30,6 +30,7 @@ data class LockCenterUiState(
     val importProgress: VaultImportProgress? = null,
     val pendingOriginalDeleteUris: List<String> = emptyList(),
     val pendingUnresolvedOriginalNames: List<String> = emptyList(),
+    val entriesStillInGallery: Set<String> = emptySet(),
     val statusMessage: String? = null,
     val freshlyGeneratedRecoveryCode: String? = null
 )
@@ -69,6 +70,11 @@ class LockCenterViewModel(
             }
         }
         viewModelScope.launch {
+            vaultRepository.entries.collect { list ->
+                refreshGalleryPresenceInternal(list)
+            }
+        }
+        viewModelScope.launch {
             securityPreferences.migrateLegacyPinIfNeeded()
             vaultRepository.initializeAndLoad()
             val current = securityPreferences.currentState()
@@ -105,6 +111,8 @@ class LockCenterViewModel(
             refreshSystemStatuses()
         } else if (sub == LockCenterSubScreen.BIOMETRICS || sub == LockCenterSubScreen.SECURITY_SETTINGS) {
             refreshSystemStatuses()
+        } else if (sub == LockCenterSubScreen.VIDEO_VAULT || sub == LockCenterSubScreen.PHOTO_VAULT) {
+            refreshGalleryPresence()
         }
     }
 
@@ -437,11 +445,70 @@ class LockCenterViewModel(
         }
     }
 
+    fun refreshGalleryPresence() {
+        viewModelScope.launch {
+            refreshGalleryPresenceInternal(vaultRepository.entries.value)
+        }
+    }
+
+    private suspend fun refreshGalleryPresenceInternal(entries: List<VaultEntry>) {
+        if (entries.isEmpty()) {
+            _uiState.update { it.copy(entriesStillInGallery = emptySet()) }
+            return
+        }
+        val remaining = vaultRepository.findOriginalsStillInGallery(entries)
+        _uiState.update { it.copy(entriesStillInGallery = remaining.keys.toSet()) }
+    }
+
+    fun requestRemoveOriginalFromGallery(entry: VaultEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existingUri = vaultRepository.resolveExistingGalleryUri(entry)
+            if (existingUri != null) {
+                _uiState.update {
+                    it.copy(pendingOriginalDeleteUris = listOf(existingUri.toString()))
+                }
+            } else {
+                refreshGalleryPresenceInternal(vaultRepository.entries.value)
+                _uiState.update {
+                    it.copy(statusMessage = "This file is already removed from mobile Gallery.")
+                }
+            }
+        }
+    }
+
+    fun requestRemoveAllRemainingOriginalsFromGallery(type: VaultMediaType? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetEntries = vaultRepository.entries.value.let { list ->
+                if (type == null) list else list.filter { it.type == type }
+            }
+            val remainingMap = vaultRepository.findOriginalsStillInGallery(targetEntries)
+            val uris = remainingMap.values.map { it.toString() }.distinct()
+            if (uris.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        pendingOriginalDeleteUris = uris,
+                        entriesStillInGallery = if (type == null) {
+                            remainingMap.keys.toSet()
+                        } else {
+                            (it.entriesStillInGallery - targetEntries.map { e -> e.id }.toSet()) + remainingMap.keys
+                        }
+                    )
+                }
+            } else {
+                refreshGalleryPresenceInternal(vaultRepository.entries.value)
+                _uiState.update {
+                    it.copy(statusMessage = "All locked files are already removed from mobile Gallery.")
+                }
+            }
+        }
+    }
+
     fun restoreVaultEntry(entry: VaultEntry, removeAfterRestore: Boolean = true) {
         viewModelScope.launch {
             vaultRepository.restoreToGallery(entry, removeAfterRestore)
                 .onSuccess { path ->
                     onMediaRestoredToGallery?.invoke(entry.type)
+                    refreshGalleryPresence()
                     val actionMsg = if (removeAfterRestore) {
                         "Restored to $path"
                     } else {

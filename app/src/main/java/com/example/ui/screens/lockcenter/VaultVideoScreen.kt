@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.VideoCall
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,6 +92,9 @@ fun VaultVideoScreen(
     onAddPlaylistLegacy: (MediaItemModel) -> Unit,
     onAddQueueLegacy: (MediaItemModel) -> Unit,
     onPlayAudioLegacy: (MediaItemModel, List<MediaItemModel>) -> Unit,
+    entriesStillInGallery: Set<String> = emptySet(),
+    onRemoveOriginalFromGallery: (VaultEntry) -> Unit = {},
+    onRemoveAllOriginalsFromGallery: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -205,12 +209,71 @@ fun VaultVideoScreen(
                     }
                 }
             } else {
+                val remainingGalleryVideos = remember(encryptedVideos, entriesStillInGallery) {
+                    encryptedVideos.filter { it.id in entriesStillInGallery }
+                }
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (remainingGalleryVideos.isNotEmpty()) {
+                        item(key = "still_in_gallery_banner") {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("video_vault_gallery_banner"),
+                                shape = RoundedCornerShape(16.dp),
+                                color = SlateContainer
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .border(
+                                            1.dp,
+                                            ElectricCyan.copy(alpha = 0.65f),
+                                            RoundedCornerShape(16.dp)
+                                        )
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.WarningAmber,
+                                            contentDescription = null,
+                                            tint = ElectricCyan,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${remainingGalleryVideos.size} locked video${if (remainingGalleryVideos.size == 1) " is" else "s are"} still in Gallery",
+                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                            )
+                                            Text(
+                                                text = "Remove original${if (remainingGalleryVideos.size == 1) "" else "s"} from your mobile Gallery. Locked copies stay safe here.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    Button(
+                                        onClick = onRemoveAllOriginalsFromGallery,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("video_vault_remove_all_gallery_btn")
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Remove from Gallery")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     items(encryptedVideos, key = { it.id }) { entry ->
+                        val stillInGallery = entry.id in entriesStillInGallery
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -219,61 +282,88 @@ fun VaultVideoScreen(
                             shape = RoundedCornerShape(16.dp),
                             color = SlateContainer
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .border(1.dp, SlateOutline.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(12.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(CyanContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.PlayCircle,
-                                        contentDescription = null,
-                                        tint = ElectricCyan,
-                                        modifier = Modifier.size(30.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = entry.originalName,
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(CyanContainer),
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            Icons.Rounded.Lock,
+                                            Icons.Rounded.PlayCircle,
                                             contentDescription = null,
                                             tint = ElectricCyan,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Text(
-                                            text = buildString {
-                                                append("AES-256")
-                                                if (entry.originalSizeBytes > 0) append(" · ${formatVaultBytes(entry.originalSizeBytes)}")
-                                                if (entry.durationMs > 0) append(" · ${formatDuration(entry.durationMs)}")
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            modifier = Modifier.size(30.dp)
                                         )
                                     }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.originalName,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Lock,
+                                                contentDescription = null,
+                                                tint = ElectricCyan,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append("AES-256")
+                                                    if (entry.originalSizeBytes > 0) append(" · ${formatVaultBytes(entry.originalSizeBytes)}")
+                                                    if (entry.durationMs > 0) append(" · ${formatDuration(entry.durationMs)}")
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (stillInGallery) {
+                                            Text(
+                                                text = "Still in mobile Gallery",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = ElectricCyan
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { restoreConfirm = entry },
+                                        modifier = Modifier.testTag("video_vault_restore_${entry.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.Restore, contentDescription = "Restore to gallery", tint = ElectricCyan)
+                                    }
+                                    IconButton(
+                                        onClick = { deleteConfirm = entry },
+                                        modifier = Modifier.testTag("video_vault_delete_${entry.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete video", tint = ErrorRed)
+                                    }
                                 }
-                                IconButton(onClick = { restoreConfirm = entry }) {
-                                    Icon(Icons.Rounded.Restore, contentDescription = "Restore to gallery", tint = ElectricCyan)
-                                }
-                                IconButton(onClick = { deleteConfirm = entry }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete video", tint = ErrorRed)
+                                if (stillInGallery) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    OutlinedButton(
+                                        onClick = { onRemoveOriginalFromGallery(entry) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("video_vault_remove_gallery_${entry.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Remove original from Gallery")
+                                    }
                                 }
                             }
                         }
@@ -367,8 +457,9 @@ fun VaultVideoScreen(
             title = { Text("Restore or Export Video?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val targetFolder = entry.originalRelativePath.trim().trimEnd('/').ifBlank { "Movies/WAQAS RESTORED" }
                     Text(
-                        "Choose how to save \"${entry.originalName}\" to Movies/WAQAS RESTORED:",
+                        "Choose how to save \"${entry.originalName}\" back to $targetFolder:",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedButton(

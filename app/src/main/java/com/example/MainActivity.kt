@@ -82,6 +82,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,7 +102,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.example.data.AppLanguage
@@ -136,6 +139,7 @@ import com.example.security.VaultMediaType
 import com.example.ui.screens.lockcenter.AppSelfLockGate
 import com.example.ui.screens.lockcenter.LockCenterScreen
 import com.example.ui.screens.lockcenter.OwnerLockScreen
+import com.example.ui.screens.lockcenter.VaultImportProgressDialog
 import com.example.downloader.DownloadForegroundService
 import com.example.downloader.DownloaderViewModel
 import com.example.downloader.MediaKind
@@ -514,62 +518,163 @@ private fun WaqasPlayerRoot(
         }
     }
 
+    val vaultCoroutineScope = rememberCoroutineScope()
+    var api29PendingDeleteQueue by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var processApi29DeleteQueue: (() -> Unit)? = null
+
     val vaultOriginalDeleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && api29PendingDeleteQueue.isNotEmpty()) {
+                val finished = api29PendingDeleteQueue.first()
+                val rest = api29PendingDeleteQueue.drop(1)
+                api29PendingDeleteQueue = rest
+                vaultCoroutineScope.launch(Dispatchers.IO) {
+                    runCatching { activity.contentResolver.delete(finished, null, null) }
+                    withContext(Dispatchers.Main) {
+                        if (rest.isNotEmpty()) {
+                            processApi29DeleteQueue?.invoke()
+                        } else {
+                            viewModel.refreshLibrary()
+                            photoViewModel.refreshPhotos()
+                            lockCenterViewModel.refreshGalleryPresence()
+                            viewModel.showToast("Original file(s) removed from mobile Gallery. Locked copies are safe inside Vault.")
+                        }
+                    }
+                }
+            } else {
+                api29PendingDeleteQueue = emptyList()
+                viewModel.refreshLibrary()
+                photoViewModel.refreshPhotos()
+                lockCenterViewModel.refreshGalleryPresence()
+                viewModel.showToast("Original file(s) removed from mobile Gallery. Locked copies are safe inside Vault.")
+            }
+        } else {
+            api29PendingDeleteQueue = emptyList()
             viewModel.refreshLibrary()
             photoViewModel.refreshPhotos()
-            viewModel.showToast("Original file(s) removed from mobile Gallery. Locked copies are safe inside Vault.")
-        } else {
-            viewModel.showToast("Removal canceled. Encrypted copy is safe in Vault; original stayed in Gallery.")
+            lockCenterViewModel.refreshGalleryPresence()
+            viewModel.showToast("Original stayed in Gallery. Open Video Vault anytime and tap 'Remove from Gallery'.")
+        }
+    }
+
+    processApi29DeleteQueue = {
+        val next = api29PendingDeleteQueue.firstOrNull()
+        if (next != null) {
+            vaultCoroutineScope.launch(Dispatchers.IO) {
+                var recoverySender: android.content.IntentSender? = null
+                try {
+                    activity.contentResolver.delete(next, null, null)
+                } catch (e: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        e is android.app.RecoverableSecurityException
+                    ) {
+                        recoverySender = e.userAction.actionIntent.intentSender
+                    }
+                } catch (_: Throwable) {
+                }
+                withContext(Dispatchers.Main) {
+                    if (recoverySender != null) {
+                        val launched = runCatching {
+                            vaultOriginalDeleteLauncher.launch(
+                                IntentSenderRequest.Builder(recoverySender).build()
+                            )
+                        }.isSuccess
+                        if (!launched) {
+                            api29PendingDeleteQueue = api29PendingDeleteQueue.drop(1)
+                            if (api29PendingDeleteQueue.isNotEmpty()) {
+                                processApi29DeleteQueue?.invoke()
+                            } else {
+                                viewModel.refreshLibrary()
+                                photoViewModel.refreshPhotos()
+                                lockCenterViewModel.refreshGalleryPresence()
+                            }
+                        }
+                    } else {
+                        api29PendingDeleteQueue = api29PendingDeleteQueue.drop(1)
+                        if (api29PendingDeleteQueue.isNotEmpty()) {
+                            processApi29DeleteQueue?.invoke()
+                        } else {
+                            viewModel.refreshLibrary()
+                            photoViewModel.refreshPhotos()
+                            lockCenterViewModel.refreshGalleryPresence()
+                            viewModel.showToast("Original file(s) removed from mobile Gallery. Locked copies are safe inside Vault.")
+                        }
+                    }
+                }
+            }
         }
     }
 
     val requestGalleryRemovalForVault: (List<Uri>) -> Unit = { uris ->
-        val validUris = uris.filter { it.scheme.equals("content", ignoreCase = true) }
-        if (validUris.isEmpty()) {
-            viewModel.showToast("Locked inside Vault. Original could not be linked to Gallery for auto-removal.")
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val req = MediaStore.createDeleteRequest(activity.contentResolver, validUris)
-                vaultOriginalDeleteLauncher.launch(
-                    IntentSenderRequest.Builder(req.intentSender).build()
-                )
-            }.onFailure { err ->
-                viewModel.showToast("Gallery removal request failed: ${err.message ?: "unsupported file URI"}")
+        vaultCoroutineScope.launch(Dispatchers.IO) {
+            val existingUris = uris
+                .filter { it.scheme.equals("content", ignoreCase = true) }
+                .distinct()
+                .filter { lockCenterViewModel.vaultRepository.mediaStoreUriExists(it) }
+
+            if (existingUris.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    viewModel.refreshLibrary()
+                    photoViewModel.refreshPhotos()
+                    lockCenterViewModel.refreshGalleryPresence()
+                    viewModel.showToast("Locked inside Vault. Original is already removed or not linked to Gallery.")
+                }
+                return@launch
             }
-        } else {
-            var removed = 0
-            var recoveryIntent: android.content.IntentSender? = null
-            validUris.forEach { uri ->
+
+            // Try direct MediaStore delete first (succeeds immediately with zero popup for app-owned files)
+            var directDeleted = 0
+            val needsApproval = mutableListOf<Uri>()
+            existingUris.forEach { uri ->
                 try {
-                    if (activity.contentResolver.delete(uri, null, null) > 0) removed++
-                } catch (e: SecurityException) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                        e is android.app.RecoverableSecurityException &&
-                        recoveryIntent == null
-                    ) {
-                        recoveryIntent = e.userAction.actionIntent.intentSender
+                    val deletedRows = activity.contentResolver.delete(uri, null, null)
+                    if (deletedRows > 0 || !lockCenterViewModel.vaultRepository.mediaStoreUriExists(uri)) {
+                        directDeleted++
+                    } else {
+                        needsApproval.add(uri)
                     }
+                } catch (_: SecurityException) {
+                    needsApproval.add(uri)
                 } catch (_: Throwable) {
+                    if (lockCenterViewModel.vaultRepository.mediaStoreUriExists(uri)) {
+                        needsApproval.add(uri)
+                    }
                 }
             }
-            if (recoveryIntent != null) {
-                runCatching {
-                    vaultOriginalDeleteLauncher.launch(
-                        IntentSenderRequest.Builder(recoveryIntent!!).build()
-                    )
+
+            withContext(Dispatchers.Main) {
+                if (directDeleted > 0) {
+                    viewModel.refreshLibrary()
+                    photoViewModel.refreshPhotos()
+                    lockCenterViewModel.refreshGalleryPresence()
                 }
-            } else {
-                viewModel.refreshLibrary()
-                photoViewModel.refreshPhotos()
-                viewModel.showToast("Removed $removed original file(s) from mobile Gallery.")
+                if (needsApproval.isEmpty()) {
+                    if (directDeleted > 0) {
+                        viewModel.showToast("Removed $directDeleted original file(s) from mobile Gallery. Locked copy is safe in Vault.")
+                    } else {
+                        viewModel.showToast("Locked inside Vault. Original could not be removed automatically — retry from Video Vault.")
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching {
+                        val req = MediaStore.createDeleteRequest(activity.contentResolver, needsApproval)
+                        vaultOriginalDeleteLauncher.launch(
+                            IntentSenderRequest.Builder(req.intentSender).build()
+                        )
+                    }.onFailure { err ->
+                        lockCenterViewModel.refreshGalleryPresence()
+                        viewModel.showToast("Gallery removal request failed: ${err.message ?: "unsupported file URI"}")
+                    }
+                } else {
+                    api29PendingDeleteQueue = needsApproval
+                    processApi29DeleteQueue?.invoke()
+                }
             }
         }
     }
 
-    // Automatically prompt Android to remove originals from mobile Gallery as soon as encryption + SHA-256 verification completes
+    // Automatically remove originals from mobile Gallery as soon as encryption + SHA-256 verification completes
     LaunchedEffect(lockUiState.pendingOriginalDeleteUris) {
         if (lockUiState.pendingOriginalDeleteUris.isNotEmpty()) {
             val uris = lockUiState.pendingOriginalDeleteUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
@@ -577,6 +682,15 @@ private fun WaqasPlayerRoot(
             if (uris.isNotEmpty()) {
                 requestGalleryRemovalForVault(uris)
             }
+        }
+    }
+
+    // Surface Vault status messages when locking/unlocking from outside the Private Vault screen
+    LaunchedEffect(lockUiState.statusMessage, uiState.destination) {
+        val msg = lockUiState.statusMessage
+        if (msg != null && uiState.destination != MainDestination.PRIVATE) {
+            viewModel.showToast(msg)
+            lockCenterViewModel.clearStatusMessage()
         }
     }
 
@@ -1230,7 +1344,9 @@ private fun WaqasPlayerRoot(
                                 onCreatePlaylist = { viewModel.setShowCreatePlaylistDialog(true) },
                                 onOpenPlaylist = { viewModel.openPlaylist(it) },
                                 onDeletePlaylist = { viewModel.deletePlaylist(it) },
-                                onRemoveFromPlaylist = { plId, uri -> viewModel.removeItemFromPlaylist(plId, uri) }
+                                onRemoveFromPlaylist = { plId, uri -> viewModel.removeItemFromPlaylist(plId, uri) },
+                                getScrollPosition = viewModel::getScrollPosition,
+                                onSaveScrollPosition = viewModel::saveScrollPosition
                             )
                         }
                         MainDestination.FOLDERS -> {
@@ -1253,6 +1369,8 @@ private fun WaqasPlayerRoot(
                                     viewModel.showToast("Locking & encrypting video in Vault…")
                                     lockCenterViewModel.importMedia(listOf(item.uri), VaultMediaType.VIDEO)
                                 },
+                                getScrollPosition = viewModel::getScrollPosition,
+                                onSaveScrollPosition = viewModel::saveScrollPosition,
                                 onBack = { viewModel.setDestination(MainDestination.VIDEOS) }
                             )
                         }
@@ -1308,7 +1426,14 @@ private fun WaqasPlayerRoot(
                                     }
                                 },
                                 onBack = { viewModel.setDestination(MainDestination.VIDEOS) },
-                                onShowMessage = { msg -> viewModel.showToast(msg) }
+                                onShowMessage = { msg -> viewModel.showToast(msg) },
+                                onMediaSavedToGallery = { kind ->
+                                    if (kind == MediaKind.PHOTO) {
+                                        photoViewModel.refreshPhotos()
+                                    } else {
+                                        viewModel.refreshLibrary()
+                                    }
+                                }
                             )
                         }
                         MainDestination.SHARE -> {
@@ -1523,6 +1648,13 @@ private fun WaqasPlayerRoot(
             },
             onDismiss = { viewModel.dismissDialogs() }
         )
+    }
+
+    // Show encryption progress globally when locking videos from Videos / Folders tabs
+    if (uiState.destination != MainDestination.PRIVATE) {
+        lockUiState.importProgress?.let { progress ->
+            VaultImportProgressDialog(progress = progress)
+        }
     }
 
     // Optional Lock Center self-lock (completely separate from the Camera recording password)
