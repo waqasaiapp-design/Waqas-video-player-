@@ -16,6 +16,8 @@ enum class MainDestination {
     AUDIO,
     DOWNLOADER,
     CAMERA,
+    EDITOR,
+    WALLPAPERS,
     FOLDERS,
     SHARE,
     PRIVATE,

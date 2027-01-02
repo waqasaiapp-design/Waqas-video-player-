@@ -399,4 +399,43 @@ class SecurityCryptoAndVaultTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun vaultRepository_resolveBestCanonicalUriAndScanPaths_handleRestrictedOrMissingRows() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempRoot = File(context.cacheDir, "vault_canonical_fallback_${System.nanoTime()}").apply { mkdirs() }
+        val key = testAesKey()
+        val repo = VaultRepository(context, vaultRootOverride = tempRoot, keyProvider = { key })
+        try {
+            val payload = ByteArray(8 * 1024).also { SecureRandom().nextBytes(it) }
+            val canonicalUriStr = "content://media/external/video/media/777123"
+            val entry = repo.encryptBytesForTest(
+                id = "vid-canonical-unqueryable",
+                bytes = payload,
+                type = VaultMediaType.VIDEO,
+                name = "gallery_clip.mp4",
+                mimeType = "video/mp4",
+                extension = "mp4"
+            ).copy(originalUriString = canonicalUriStr)
+
+            // Even when MediaStore query() returns 0 rows (e.g. Scoped Storage / OEM restriction),
+            // resolveBestCanonicalUri must preserve the canonical URI so createDeleteRequest can still run.
+            assertEquals(Uri.parse(canonicalUriStr), repo.resolveBestCanonicalUri(entry))
+            assertNull(repo.resolveExistingGalleryUri(entry))
+
+            // queryDataPathsForScan must safely skip missing/non-existent URIs without throwing.
+            val paths = repo.queryDataPathsForScan(
+                listOf(Uri.parse(canonicalUriStr), Uri.parse("file:///nonexistent/test.mp4"))
+            )
+            assertTrue(paths.isEmpty())
+
+            // Non-canonical picker URI with no MediaStore backing returns null rather than crashing.
+            val pickerOnly = entry.copy(
+                originalUriString = "content://media/picker/0/com.android.providers.media.photopicker/media/98765"
+            )
+            assertNull(repo.resolveBestCanonicalUri(pickerOnly))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

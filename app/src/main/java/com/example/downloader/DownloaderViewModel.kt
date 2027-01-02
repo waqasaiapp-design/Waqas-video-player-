@@ -3,6 +3,10 @@ package com.example.downloader
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.security.OwnerAuthManager
+import com.example.security.OwnerAuthState
+import com.example.security.OwnerVerifyResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -11,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 data class DownloaderUiState(
@@ -25,12 +30,19 @@ data class DownloaderUiState(
     val detectedBrowserMedia: List<DownloadableMedia> = emptyList(),
     val selectedFilter: DownloadFilter = DownloadFilter.ALL,
     val autoDownloadEnabled: Boolean = true,
-    val snackbarMessage: String? = null
+    val snackbarMessage: String? = null,
+    // Permanent owner password lock — applies strictly to DownloaderTab.STATUS only.
+    val isStatusUnlocked: Boolean = false,
+    val isVerifyingStatusPassword: Boolean = false,
+    val statusUnlockedAtMs: Long = 0L,
+    val statusAuthState: OwnerAuthState = OwnerAuthState()
 )
 
 class DownloaderViewModel(
     private val engine: MediaDownloadEngine,
-    private val resolver: MediaUrlResolver = MediaUrlResolver()
+    private val resolver: MediaUrlResolver = MediaUrlResolver(),
+    private val statusAuthManager: OwnerAuthManager? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DownloaderUiState())
@@ -42,8 +54,83 @@ class DownloaderViewModel(
     private var resolveJob: Job? = null
     private val requestCounter = AtomicLong(0L)
 
+    init {
+        refreshStatusAuthState()
+    }
+
     fun selectTab(tab: DownloaderTab) {
+        val prev = _uiState.value.activeTab
+        if (tab != DownloaderTab.STATUS || prev != DownloaderTab.STATUS) {
+            lockStatusAccess()
+        }
         _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun refreshStatusAuthState() {
+        val mgr = statusAuthManager ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = mgr.loadState()
+            _uiState.update { it.copy(statusAuthState = loaded) }
+        }
+    }
+
+    suspend fun verifyStatusPassword(candidate: String): OwnerVerifyResult {
+        val mgr = statusAuthManager
+            ?: return OwnerVerifyResult.InvalidPassword(failedAttempts = 1, lockoutSeconds = 0)
+        _uiState.update { it.copy(isVerifyingStatusPassword = true) }
+        return try {
+            val (result, state) = withContext(Dispatchers.Default) {
+                mgr.verifyPassword(candidate)
+            }
+            if (result is OwnerVerifyResult.Success) {
+                val now = clockMs()
+                _uiState.update {
+                    it.copy(
+                        isStatusUnlocked = true,
+                        statusUnlockedAtMs = now,
+                        statusAuthState = state
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isStatusUnlocked = false,
+                        statusUnlockedAtMs = 0L,
+                        statusAuthState = state
+                    )
+                }
+            }
+            result
+        } finally {
+            _uiState.update { it.copy(isVerifyingStatusPassword = false) }
+        }
+    }
+
+    fun lockStatusAccess() {
+        val wasUnlocked = _uiState.value.isStatusUnlocked
+        _uiState.update {
+            it.copy(
+                isStatusUnlocked = false,
+                statusUnlockedAtMs = 0L
+            )
+        }
+        val mgr = statusAuthManager ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = if (wasUnlocked) mgr.markLocked(clockMs()) else mgr.loadState()
+            _uiState.update { it.copy(statusAuthState = updated) }
+        }
+    }
+
+    fun checkStatusSessionExpiry(nowMs: Long = clockMs()) {
+        val state = _uiState.value
+        if (state.isStatusUnlocked) {
+            val elapsed = nowMs - state.statusUnlockedAtMs
+            if (state.statusUnlockedAtMs <= 0L || elapsed >= STATUS_SESSION_TIMEOUT_MS) {
+                lockStatusAccess()
+            }
+        } else {
+            refreshStatusAuthState()
+        }
     }
 
     fun updateUrlInput(text: String) {
@@ -53,6 +140,7 @@ class DownloaderViewModel(
     fun handleIncomingSharedLink(rawText: String) {
         val url = MediaUrlResolver.extractSafeHttpUrl(rawText) ?: rawText.trim()
         if (url.isBlank()) return
+        lockStatusAccess()
         _uiState.update {
             it.copy(
                 activeTab = DownloaderTab.HOME,
@@ -128,6 +216,7 @@ class DownloaderViewModel(
 
     fun openUrlInBrowser(url: String) {
         val safeUrl = MediaUrlResolver.extractSafeHttpUrl(url) ?: return
+        lockStatusAccess()
         _uiState.update {
             it.copy(
                 activeTab = DownloaderTab.BROWSER,
@@ -207,11 +296,17 @@ class DownloaderViewModel(
 
     class Factory(
         private val engine: MediaDownloadEngine,
-        private val resolver: MediaUrlResolver = MediaUrlResolver()
+        private val resolver: MediaUrlResolver = MediaUrlResolver(),
+        private val statusAuthManager: OwnerAuthManager? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return DownloaderViewModel(engine, resolver) as T
+            return DownloaderViewModel(engine, resolver, statusAuthManager) as T
         }
+    }
+
+    companion object {
+        const val STATUS_STATE_FILE_NAME = "waqas_status_owner_auth_state.bin"
+        const val STATUS_SESSION_TIMEOUT_MS = 5 * 60 * 1000L
     }
 }

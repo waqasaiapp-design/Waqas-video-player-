@@ -76,10 +76,14 @@ import coil.request.ImageRequest
 import com.example.downloader.MediaKind
 import com.example.downloader.StatusMediaFilter
 import com.example.downloader.StatusSourceFilter
+import com.example.downloader.WhatsAppRecoveryRepository
+import com.example.downloader.WhatsAppSaverSection
 import com.example.downloader.WhatsAppSource
 import com.example.downloader.WhatsAppStatusItem
 import com.example.downloader.WhatsAppStatusRepository
 import com.example.downloader.formatByteSize
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import kotlinx.coroutines.launch
 
 private val WhatsAppGreen = Color(0xFF25D366)
@@ -94,7 +98,9 @@ fun WhatsAppStatusTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val repository = remember(context) { WhatsAppStatusRepository(context.applicationContext) }
+    val recoveryRepository = remember(context) { WhatsAppRecoveryRepository.getInstance(context.applicationContext) }
 
+    var activeSection by remember { mutableStateOf(WhatsAppSaverSection.STATUSES) }
     var sourceFilter by remember { mutableStateOf(StatusSourceFilter.ALL) }
     var mediaFilter by remember { mutableStateOf(StatusMediaFilter.ALL) }
     var pendingSource by remember { mutableStateOf(WhatsAppSource.WHATSAPP) }
@@ -209,6 +215,71 @@ fun WhatsAppStatusTab(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // Section switcher: Statuses | Messages (Anti-Delete) | Media (Videos & Photos) | Voice Notes
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            WhatsAppSaverSection.entries.forEach { section ->
+                val selected = activeSection == section
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (selected) WhatsAppGreen else MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) WhatsAppGreen else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { activeSection = section }
+                        .testTag("wa_section_${section.name.lowercase()}")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    ) {
+                        Text(
+                            text = section.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.Black else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        when (activeSection) {
+            WhatsAppSaverSection.MESSAGES -> {
+                WhatsAppMessagesView(
+                    repository = recoveryRepository,
+                    onShowMessage = onShowMessage
+                )
+            }
+            WhatsAppSaverSection.MEDIA -> {
+                WhatsAppRecoveredMediaView(
+                    repository = recoveryRepository,
+                    onPlayVideo = onPlayVideo,
+                    onShareMedia = onShareMedia,
+                    onMediaSavedToGallery = onMediaSavedToGallery,
+                    onShowMessage = onShowMessage
+                )
+            }
+            WhatsAppSaverSection.VOICE -> {
+                WhatsAppVoiceNotesView(
+                    repository = recoveryRepository,
+                    onShareMedia = onShareMedia,
+                    onMediaSavedToGallery = onMediaSavedToGallery,
+                    onShowMessage = onShowMessage
+                )
+            }
+            WhatsAppSaverSection.STATUSES -> {
         // Source switcher + Refresh
         Row(
             modifier = Modifier
@@ -424,6 +495,8 @@ fun WhatsAppStatusTab(
                     onClick = { previewItem = item },
                     onSaveClick = { saveOne(item) }
                 )
+            }
+        }
             }
         }
     }

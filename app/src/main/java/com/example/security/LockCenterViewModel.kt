@@ -462,15 +462,16 @@ class LockCenterViewModel(
 
     fun requestRemoveOriginalFromGallery(entry: VaultEntry) {
         viewModelScope.launch(Dispatchers.IO) {
-            val existingUri = vaultRepository.resolveExistingGalleryUri(entry)
-            if (existingUri != null) {
+            val targetUri = vaultRepository.resolveExistingGalleryUri(entry)
+                ?: vaultRepository.resolveBestCanonicalUri(entry)
+            if (targetUri != null) {
                 _uiState.update {
-                    it.copy(pendingOriginalDeleteUris = listOf(existingUri.toString()))
+                    it.copy(pendingOriginalDeleteUris = listOf(targetUri.toString()))
                 }
             } else {
                 refreshGalleryPresenceInternal(vaultRepository.entries.value)
                 _uiState.update {
-                    it.copy(statusMessage = "This file is already removed from mobile Gallery.")
+                    it.copy(statusMessage = "Original could not be linked to mobile Gallery.")
                 }
             }
         }

@@ -256,6 +256,16 @@
     <string name="update_up_to_date_title">Already Up to Date</string>
     <string name="update_download_btn">Download Update</string>
     <string name="update_install_btn">Install Update</string>
+
+    <!-- Studio Editor (Video, Photo & Audio) -->
+    <string name="nav_editor">Editor</string>
+    <string name="editor_title">Studio Editor</string>
+    <string name="editor_subtitle">Video · Photo · Audio</string>
+
+    <!-- Mobile Wallpapers -->
+    <string name="nav_wallpapers">Wallpapers</string>
+    <string name="wallpapers_title">Mobile Wallpapers</string>
+    <string name="wallpapers_subtitle">Cars · Phones · Flowers · 4K HD</string>
 </resources>
 
 

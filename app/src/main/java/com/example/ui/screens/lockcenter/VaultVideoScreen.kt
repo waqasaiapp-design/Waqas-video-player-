@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,15 +25,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.VideoCall
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -63,6 +66,7 @@ import com.example.data.formatDuration
 import com.example.security.VaultEntry
 import com.example.security.VaultRepository
 import com.example.ui.components.VideoListRow
+import com.example.ui.components.VideoThumbnail
 import com.example.ui.theme.AzureBlue
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.ElectricCyan
@@ -95,6 +99,7 @@ fun VaultVideoScreen(
     entriesStillInGallery: Set<String> = emptySet(),
     onRemoveOriginalFromGallery: (VaultEntry) -> Unit = {},
     onRemoveAllOriginalsFromGallery: () -> Unit = {},
+    libraryVideos: List<MediaItemModel> = emptyList(),
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -103,11 +108,24 @@ fun VaultVideoScreen(
     var prepareError by remember { mutableStateOf<String?>(null) }
     var restoreConfirm by remember { mutableStateOf<VaultEntry?>(null) }
     var deleteConfirm by remember { mutableStateOf<VaultEntry?>(null) }
+    var showLibraryPicker by remember { mutableStateOf(false) }
+    var selectedPickerUris by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val multiVideoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 25)
     ) { uris ->
         if (uris.isNotEmpty()) onImportVideos(uris)
+    }
+
+    val openVideoPicker: () -> Unit = {
+        if (libraryVideos.isNotEmpty()) {
+            selectedPickerUris = emptySet()
+            showLibraryPicker = true
+        } else {
+            multiVideoPicker.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+            )
+        }
     }
 
     fun launchSecurePlayback(entry: VaultEntry) {
@@ -196,11 +214,7 @@ fun VaultVideoScreen(
                     )
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
-                        onClick = {
-                            multiVideoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                            )
-                        },
+                        onClick = openVideoPicker,
                         modifier = Modifier.testTag("video_vault_import_btn")
                     ) {
                         Icon(Icons.Rounded.VideoCall, contentDescription = null)
@@ -402,11 +416,7 @@ fun VaultVideoScreen(
 
         if (encryptedVideos.isNotEmpty() || legacyPrivateVideos.isNotEmpty()) {
             FloatingActionButton(
-                onClick = {
-                    multiVideoPicker.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                    )
-                },
+                onClick = openVideoPicker,
                 containerColor = ElectricCyan,
                 contentColor = ObsidianCanvas,
                 modifier = Modifier
@@ -503,6 +513,144 @@ fun VaultVideoScreen(
                     onDeleteVaultVideo(entry)
                     deleteConfirm = null
                 }) { Text("Delete", color = ErrorRed) }
+            }
+        )
+    }
+
+    if (showLibraryPicker) {
+        val visibleLibraryVideos = remember(libraryVideos) {
+            libraryVideos.filter { it.uriString.isNotBlank() && !it.isPrivate }
+        }
+        AlertDialog(
+            onDismissRequest = { showLibraryPicker = false },
+            containerColor = SlateContainer,
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Select Videos to Lock",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Text(
+                        text = "Direct Gallery links ensure originals are removed cleanly after locking.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .testTag("video_vault_library_picker_list"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(visibleLibraryVideos, key = { it.id }) { item ->
+                            val isSelected = item.uriString in selectedPickerUris
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isSelected) ElectricCyan else SlateOutline.copy(alpha = 0.45f),
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable {
+                                        selectedPickerUris = if (isSelected) {
+                                            selectedPickerUris - item.uriString
+                                        } else {
+                                            selectedPickerUris + item.uriString
+                                        }
+                                    }
+                                    .testTag("video_vault_picker_item_${item.id}"),
+                                color = if (isSelected) CyanContainer.copy(alpha = 0.35f) else ObsidianCanvas
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    VideoThumbnail(
+                                        uriString = item.uriString,
+                                        durationMs = item.durationMs,
+                                        modifier = Modifier.size(width = 64.dp, height = 44.dp),
+                                        isVideo = true
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title.ifBlank { item.fileName },
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                if (item.folderName.isNotBlank()) append(item.folderName)
+                                                if (item.sizeBytes > 0L) {
+                                                    if (isNotEmpty()) append(" · ")
+                                                    append(formatVaultBytes(item.sizeBytes))
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                                        tint = if (isSelected) ElectricCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showLibraryPicker = false
+                            multiVideoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("video_vault_system_picker_btn")
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("System Picker")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLibraryPicker = false }) {
+                    Text("Cancel")
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = selectedPickerUris.isNotEmpty(),
+                    onClick = {
+                        val chosen = selectedPickerUris.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+                        showLibraryPicker = false
+                        selectedPickerUris = emptySet()
+                        if (chosen.isNotEmpty()) {
+                            onImportVideos(chosen)
+                        }
+                    },
+                    modifier = Modifier.testTag("video_vault_picker_confirm_btn")
+                ) {
+                    Text(
+                        if (selectedPickerUris.isEmpty()) "Lock & Remove"
+                        else "Lock & Remove (${selectedPickerUris.size})"
+                    )
+                }
             }
         )
     }

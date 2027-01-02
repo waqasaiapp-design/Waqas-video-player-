@@ -70,6 +70,7 @@ fun LockCenterScreen(
     activity: FragmentActivity?,
     lockViewModel: LockCenterViewModel,
     legacyPrivateVideos: List<MediaItemModel>,
+    libraryVideos: List<MediaItemModel> = emptyList(),
     onPlayVideo: (MediaItemModel, List<MediaItemModel>) -> Unit,
     onToggleLegacyFavorite: (MediaItemModel) -> Unit,
     onShareLegacy: (MediaItemModel) -> Unit,
@@ -406,6 +407,7 @@ fun LockCenterScreen(
                 VaultVideoScreen(
                     encryptedVideos = videos,
                     legacyPrivateVideos = legacyPrivateVideos,
+                    libraryVideos = libraryVideos,
                     vaultRepository = lockViewModel.vaultRepository,
                     onImportVideos = { uris -> lockViewModel.importMedia(uris, VaultMediaType.VIDEO) },
                     onPlayDecryptedVideo = { model -> onPlayVideo(model, listOf(model)) },

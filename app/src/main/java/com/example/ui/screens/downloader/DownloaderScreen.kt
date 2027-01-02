@@ -305,12 +305,16 @@ fun DownloaderScreen(
                     onShowMessage = onShowMessage
                 )
 
-                DownloaderTab.STATUS -> WhatsAppStatusTab(
-                    onPlayVideo = onPlayVideo,
-                    onShareMedia = onShareMedia,
-                    onMediaSavedToGallery = onMediaSavedToGallery,
-                    onShowMessage = onShowMessage
-                )
+                DownloaderTab.STATUS -> {
+                    if (uiState.isStatusUnlocked) {
+                        WhatsAppStatusTab(
+                            onPlayVideo = onPlayVideo,
+                            onShareMedia = onShareMedia,
+                            onMediaSavedToGallery = onMediaSavedToGallery,
+                            onShowMessage = onShowMessage
+                        )
+                    }
+                }
 
                 DownloaderTab.DOWNLOADS -> DownloadsQueueTab(
                     tasks = tasks,
